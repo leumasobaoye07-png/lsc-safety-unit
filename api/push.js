@@ -3,15 +3,27 @@
 // notification text from the stored row, so pushes can't be forged or spammed.
 
 const webpush = require('web-push');
+const crypto = require('crypto');
 
-const { VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY } = process.env;
+// Must match VAPID_PUBLIC_KEY in index.html and sw.js (browsers subscribed with it).
+const VAPID_PUBLIC_KEY = 'BDbu43RqzhNIiFE3McOiIE5eY2pBF0ZCp0N_Uc4RS6dy7UC5uGRzVr1IiBfaEJFXQGIKftNpwo1aSXqbHyG8iIY';
+const VAPID_PRIVATE_KEY = (process.env.VAPID_PRIVATE_KEY || '').trim();
 // Same public values as index.html; all access is checked inside the lsc_* functions.
 const SUPABASE_URL = 'https://rpgskgleoltfaiadeyot.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_ka3e0ngwN0PeLMeRYqgD6w_1FrDeiVW';
 const rawSubject = (process.env.VAPID_SUBJECT || '').trim();
 const VAPID_SUBJECT = /^(mailto:|https:)/.test(rawSubject) ? rawSubject : 'mailto:admin@lscsafety.app';
 
-webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+// Detect a private key that doesn't belong to the public key (pushes would all be rejected).
+let VAPID_OK = false;
+try {
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.setPrivateKey(Buffer.from(VAPID_PRIVATE_KEY, 'base64url'));
+  VAPID_OK = ecdh.getPublicKey().toString('base64url') === VAPID_PUBLIC_KEY;
+  webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+} catch (e) {
+  console.error('VAPID setup failed:', e.message);
+}
 
 async function rpc(fn, args) {
   const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
@@ -25,7 +37,8 @@ async function rpc(fn, args) {
 }
 
 module.exports = async function handler(req, res) {
-  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed', vapidOk: VAPID_OK });
+  if (!VAPID_OK) return res.status(500).json({ error: 'vapid_key_mismatch' });
 
   const { token, kind, refId } = req.body || {};
   if (!token || !['chat', 'emergency'].includes(kind) || !Number.isFinite(Number(refId))) {
