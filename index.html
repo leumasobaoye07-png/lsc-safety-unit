@@ -104,6 +104,8 @@ const api = {
   members: () => rpc("lsc_members"),
   login: (memberId, pin) => rpc("lsc_login", { p_member_id: memberId, p_pin: pin }),
   logout: () => rpc("lsc_logout", { p_token: getToken() }).catch(() => {}),
+  chatDelete: id => rpc("lsc_chat_delete", { p_token: getToken(), p_id: id }),
+  chatClear: () => rpc("lsc_chat_clear", { p_token: getToken() }),
   changePin: pin => rpc("lsc_change_pin", { p_token: getToken(), p_new_pin: pin }),
   load: () => rpc("lsc_load", { p_token: getToken() }),
   sync: (msgAfter, clockAfter) => rpc("lsc_sync", { p_token: getToken(), p_msg_after: msgAfter, p_clock_after: clockAfter }),
@@ -857,6 +859,7 @@ function MainApp() {
   const chatLastIdRef = useRef(null);
   const openChatRef = useRef(typeof location !== "undefined" && location.hash === "#chat");
   const [pendingMsgs, setPendingMsgs] = useState([]);
+  const [selectedMsgId, setSelectedMsgId] = useState(null);
   const [chatNewBelow, setChatNewBelow] = useState(0);
   const [chatShowJump, setChatShowJump] = useState(false);
   const emergencyTimerRef = useRef(null);
@@ -1265,6 +1268,32 @@ function MainApp() {
   }, [clockEvents, demoClockEvents]);
 
   // ── SEND MESSAGE ──
+  // Own messages (any message for admins). Other phones drop it on their next full reload (≤30s).
+  async function deleteMessage(msg) {
+    setSelectedMsgId(null);
+    if (!window.confirm("Delete this message for everyone?")) return;
+    if (IS_DEMO) { setDemoMessages(prev => prev.filter(m => m.id !== msg.id)); return; }
+    try {
+      await api.chatDelete(msg.id);
+      setMessages(prev => prev.filter(m => m.id !== msg.id));
+    } catch (e) {
+      if (e.message === "not_found") setMessages(prev => prev.filter(m => m.id !== msg.id));
+      else alert(e.message === "forbidden" ? "You can only delete your own messages." : "Could not delete. Check your connection.");
+    }
+  }
+
+  async function clearChat() {
+    const n = (IS_DEMO ? demoMessages : messages).length;
+    if (!window.confirm(`Clear the whole team chat?\n\nThis permanently deletes ${n} message${n === 1 ? "" : "s"} for everyone. It cannot be undone.`)) return;
+    if (IS_DEMO) { setDemoMessages([]); return; }
+    try {
+      await api.chatClear();
+      setMessages([]); setSelectedMsgId(null);
+    } catch (e) {
+      alert(e.message === "forbidden" ? "Only admins can clear the chat." : "Could not clear the chat. Check your connection.");
+    }
+  }
+
   // Shows the message at once as "Sending…"; on failure it stays with a Retry tap.
   async function sendMessage(retry) {
     const text = (retry ? retry.text : msgText).trim();
@@ -1709,19 +1738,29 @@ function MainApp() {
         {/* ══ TEAM CHAT ══ */}
         {tab === "chat" && (
           <div style={{ display: "flex", flexDirection: "column", height: "calc(100vh - 210px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))" }}>
-            <div style={{ fontSize: 10, color: C.muted, marginBottom: 8 }}>🔒 Team-only · {IS_DEMO ? "Demo (not shared)" : "Live · synced across all phones"}</div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8, gap: 8 }}>
+              <div style={{ fontSize: 10, color: C.muted }}>🔒 Team-only · {IS_DEMO ? "Demo (not shared)" : "Live · synced across all phones"}{activeMessages.length > 0 && " · tap a message to delete"}</div>
+              {isAdmin && activeMessages.length > 0 && (
+                <button onClick={clearChat} style={{ background: "#2a1212", border: "1px solid #6a2a2a", color: C.red, fontSize: 10, padding: "4px 9px", borderRadius: 7, cursor: "pointer", fontFamily: "Georgia, serif", whiteSpace: "nowrap" }}>🗑 Clear chat</button>
+              )}
+            </div>
             {!IS_DEMO && <NotifBanner permission={notifPermission} onEnable={enableNotifications} />}
             <div style={{ flex: 1, position: "relative", minHeight: 0 }}>
             <div ref={chatScrollRef} onScroll={onChatScroll} style={{ position: "absolute", inset: 0, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8, paddingBottom: 8 }}>
               {activeMessages.map(msg => {
                 const isMe = msg.sender_id === loggedIn.id;
+                const canDelete = isMe || isAdmin;
+                const selected = selectedMsgId === msg.id;
                 return (
                   <div key={msg.id} style={{ display: "flex", flexDirection: "column", alignItems: isMe ? "flex-end" : "flex-start" }}>
                     {!isMe && <div style={{ fontSize: 9, color: C.muted, marginBottom: 2, marginLeft: 4 }}>{msg.sender_name}</div>}
-                    <div style={{ background: isMe ? "linear-gradient(135deg,#1a1508,#2a2010)" : "linear-gradient(135deg,#111818,#0a1414)", border: `1px solid ${isMe ? "#3a2e1a" : "#1a3a3a"}`, borderRadius: isMe ? "12px 12px 3px 12px" : "12px 12px 12px 3px", padding: "8px 12px", maxWidth: "80%" }}>
+                    <div onClick={canDelete ? () => setSelectedMsgId(selected ? null : msg.id) : undefined} style={{ cursor: canDelete ? "pointer" : "default", outline: selected ? `1px solid ${C.gold}` : "none", background: isMe ? "linear-gradient(135deg,#1a1508,#2a2010)" : "linear-gradient(135deg,#111818,#0a1414)", border: `1px solid ${isMe ? "#3a2e1a" : "#1a3a3a"}`, borderRadius: isMe ? "12px 12px 3px 12px" : "12px 12px 12px 3px", padding: "8px 12px", maxWidth: "80%" }}>
                       <div style={{ fontSize: 12, color: isMe ? "#e8d8a0" : "#a0d8d8", lineHeight: 1.5 }}>{msg.text}</div>
                       <div style={{ fontSize: 9, color: C.dim, marginTop: 2, textAlign: "right" }}>{fT(msg.timestamp)}</div>
                     </div>
+                    {selected && (
+                      <button onClick={() => deleteMessage(msg)} style={{ marginTop: 4, background: "#2a1212", border: "1px solid #6a2a2a", color: C.red, fontSize: 10, padding: "4px 10px", borderRadius: 7, cursor: "pointer", fontFamily: "Georgia, serif" }}>🗑 Delete{!isMe ? ` ${msg.sender_name}'s message` : ""}</button>
+                    )}
                   </div>
                 );
               })}
