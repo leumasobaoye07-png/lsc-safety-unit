@@ -1,7 +1,7 @@
-// LSC Safety Unit — Service Worker v9
+// LSC Safety Unit — Service Worker v10
 // Handles: caching + push notifications + notification clicks
 
-const CACHE_NAME = 'lsc-safety-v9';
+const CACHE_NAME = 'lsc-safety-v10';
 const CACHE_URLS = [
   '/',
   '/index.html',
@@ -105,7 +105,10 @@ self.addEventListener('push', event => {
   options.data.type = 'chat';
   event.waitUntil((async () => {
     const wins = await clients.matchAll({ type: 'window', includeUncontrolled: true });
-    const onScreen = wins.some(w => w.visibilityState === 'visible');
+    // Only treat the app as on screen when it's visible AND focused. iOS can report a backgrounded
+    // Home Screen app as 'visible', which silenced real notifications. A rare double alert
+    // (banner + in-app beep) is better than a silent one.
+    const onScreen = wins.some(w => w.visibilityState === 'visible' && w.focused === true);
     if (onScreen) { options.silent = true; options.vibrate = []; options.renotify = false; }
     await self.registration.showNotification(payload.title || '💬 LSC Safety Unit', options);
     if (onScreen) {

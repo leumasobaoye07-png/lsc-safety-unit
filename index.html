@@ -1043,25 +1043,28 @@ function MainApp() {
     }
   }, [loggedIn]);
 
-  // Unlock iOS audio on first touch
+  // Keep audio unlocked. Phones suspend it whenever the screen locks or the app is backgrounded,
+  // so re-unlock on every tap and on coming back, not just the first tap after opening.
   useEffect(() => {
-    const unlock = async () => {
-      if (audioUnlocked.current) return;
+    const unlock = () => {
       try {
-        if (!audioCtx.current) audioCtx.current = new (window.AudioContext || window.webkitAudioContext)();
-        if (audioCtx.current.state === "suspended") await audioCtx.current.resume();
-        // Play silent buffer to unlock
-        const buf = audioCtx.current.createBuffer(1, 1, 22050);
-        const src = audioCtx.current.createBufferSource();
-        src.buffer = buf; src.connect(audioCtx.current.destination); src.start(0);
+        const ctx = getAudioCtx();
+        if (!ctx) return;
+        if (ctx.state === "running" && audioUnlocked.current) return;
+        const buf = ctx.createBuffer(1, 1, 22050);
+        const src = ctx.createBufferSource();
+        src.buffer = buf; src.connect(ctx.destination); src.start(0);
         audioUnlocked.current = true;
-      } catch(e) {}
+      } catch (e) {}
     };
-    document.addEventListener("touchstart", unlock, { once: true });
-    document.addEventListener("click", unlock, { once: true });
+    const onVisible = () => { if (document.visibilityState === "visible") { audioUnlocked.current = false; unlock(); } };
+    document.addEventListener("touchstart", unlock, { passive: true });
+    document.addEventListener("click", unlock);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       document.removeEventListener("touchstart", unlock);
       document.removeEventListener("click", unlock);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);
 
@@ -1309,12 +1312,25 @@ function MainApp() {
     setLoggedIn(null); setTab("home");
   }
 
+  // Phones pause the audio engine when the screen locks or the app goes to the background
+  // (iOS can leave it "interrupted" for good). Resume it, or start a fresh one, before every sound.
+  function getAudioCtx() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    let ctx = audioCtx.current;
+    if (!ctx || ctx.state === "closed") ctx = audioCtx.current = new AC();
+    if (ctx.state !== "running") {
+      ctx.resume().catch(() => {});
+      if (ctx.state === "interrupted") { try { ctx.close(); } catch (_) {} ctx = audioCtx.current = new AC(); ctx.resume().catch(() => {}); }
+    }
+    return ctx;
+  }
+
   // ── ALARM ──
   const playAlarm = useCallback(() => {
     try {
-      if (!audioCtx.current) audioCtx.current = new (window.AudioContext || window.webkitAudioContext)();
-      if (audioCtx.current.state === "suspended") audioCtx.current.resume();
-      const ctx = audioCtx.current;
+      const ctx = getAudioCtx();
+      if (!ctx) return;
       [0, 0.3, 0.6, 0.9, 1.2, 1.5].forEach(t => {
         const osc = ctx.createOscillator(); const gain = ctx.createGain();
         osc.connect(gain); gain.connect(ctx.destination);
@@ -1332,8 +1348,8 @@ function MainApp() {
   // ── CHAT BEEP ──
   const playMsgBeep = useCallback(() => {
     try {
-      if (!audioCtx.current) audioCtx.current = new (window.AudioContext || window.webkitAudioContext)();
-      const ctx = audioCtx.current;
+      const ctx = getAudioCtx();
+      if (!ctx) return;
       const osc = ctx.createOscillator(); const gain = ctx.createGain();
       osc.connect(gain); gain.connect(ctx.destination);
       osc.type = "sine"; osc.frequency.setValueAtTime(880, ctx.currentTime);
