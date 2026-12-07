@@ -4,7 +4,9 @@
 
 const webpush = require('web-push');
 
-const { SUPABASE_URL, SUPABASE_ANON_KEY, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY } = process.env;
+const { SUPABASE_ANON_KEY, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY } = process.env;
+// Env value may carry a path or trailing slash; only the origin is valid.
+const SUPABASE_URL = new URL(process.env.SUPABASE_URL.trim()).origin;
 const rawSubject = (process.env.VAPID_SUBJECT || '').trim();
 const VAPID_SUBJECT = /^(mailto:|https:)/.test(rawSubject) ? rawSubject : 'mailto:admin@lscsafety.app';
 

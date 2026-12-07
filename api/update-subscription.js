@@ -1,7 +1,8 @@
 // api/update-subscription.js — called by the service worker when the browser
 // rotates a push subscription. Knowing the old endpoint authorises the swap.
 
-const { SUPABASE_URL, SUPABASE_ANON_KEY } = process.env;
+const { SUPABASE_ANON_KEY } = process.env;
+const SUPABASE_URL = new URL(process.env.SUPABASE_URL.trim()).origin;
 
 module.exports = async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
