@@ -1,0 +1,23 @@
+name: Supabase keep-alive
+
+# Free-tier Supabase pauses after 7 days idle. Ping every 3 days.
+on:
+  schedule:
+    - cron: "17 6 */3 * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Query database via REST
+        env:
+          SUPABASE_URL: https://rpgskgleoltfaiadeyot.supabase.co
+          # Publishable key — already public in index.html.
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY || 'sb_publishable_ka3e0ngwN0PeLMeRYqgD6w_1FrDeiVW' }}
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" \
+            "$SUPABASE_URL/rest/v1/teams?select=id&limit=1" \
+            -H "apikey: $SUPABASE_KEY" -H "Authorization: Bearer $SUPABASE_KEY")
+          echo "HTTP $code"
+          [ "$code" -lt 500 ] || exit 1
