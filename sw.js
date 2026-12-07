@@ -1,7 +1,7 @@
-// LSC Safety Unit — Service Worker v6
+// LSC Safety Unit — Service Worker v7
 // Handles: caching + push notifications + notification clicks
 
-const CACHE_NAME = 'lsc-safety-v6';
+const CACHE_NAME = 'lsc-safety-v7';
 const CACHE_URLS = [
   '/',
   '/index.html',
@@ -82,6 +82,16 @@ self.addEventListener('push', event => {
 
   if (isEmergency) {
     event.waitUntil(self.registration.showNotification(payload.title || '🚨 EMERGENCY ALERT', options));
+    return;
+  }
+
+  // Duty reminders: always shown, one per reminder, never grouped with chat.
+  if (payload.type === 'duty') {
+    options.tag = `duty-${payload.kind}-${payload.timestamp}`;
+    options.requireInteraction = payload.kind === 'hour';
+    options.vibrate = [300, 100, 300];
+    options.actions = [{ action: 'open', title: 'Open roster' }];
+    event.waitUntil(self.registration.showNotification(payload.title || '🛡️ Duty reminder', options));
     return;
   }
 

@@ -101,6 +101,14 @@ const api = {
   sync: (msgAfter, clockAfter) => rpc("lsc_sync", { p_token: getToken(), p_msg_after: msgAfter, p_clock_after: clockAfter }),
   write: (action, payload = {}) => rpc("lsc_write", { p_token: getToken(), p_action: action, p: payload }),
   pushSave: s => rpc("lsc_push_save", { p_token: getToken(), p_endpoint: s.endpoint, p_p256dh: s.keys?.p256dh, p_auth: s.keys?.auth }),
+  rosterGet: (from, to) => rpc("lsc_roster_get", { p_token: getToken(), p_from: from, p_to: to }),
+  rosterGenerate: month => rpc("lsc_roster_generate", { p_token: getToken(), p_month: month }),
+  rosterAssign: (date, role, seat, memberId) => rpc("lsc_roster_assign", { p_token: getToken(), p_date: date, p_role: role, p_seat: seat, p_member: memberId || "" }),
+  rosterPublish: (month, publish) => rpc("lsc_roster_publish", { p_token: getToken(), p_month: month, p_publish: publish }),
+  team: () => rpc("lsc_team", { p_token: getToken() }),
+  memberSave: p => rpc("lsc_member_save", { p_token: getToken(), p }),
+  unavailableSet: (memberId, day, away, note) => rpc("lsc_unavailable_set", { p_token: getToken(), p_member: memberId, p_day: day, p_away: away, p_note: note || null }),
+  resetPin: (memberId, pin) => rpc("lsc_reset_pin", { p_token: getToken(), p_member_id: memberId, p_temp_pin: pin }),
 };
 
 // ─── CRYPTO — DEMO MODE ONLY ──────────────────────────────────────────────────
@@ -177,12 +185,8 @@ const TEAM_CONFIG = [
   { id: "GL", name: "Gladys",   role: "member" },
 ];
 
-// Original 13 — keeps already-published rosters (up to Q1 2026) unchanged.
-const LEGACY_ROSTER_IDS = TEAM_CONFIG.map(t => t.id);
-
 function setTeam(members) {
   TEAM_CONFIG.splice(0, TEAM_CONFIG.length, ...members.map(m => ({ id: m.id, name: m.name, role: m.role })));
-  buildQuarters();
 }
 
 const DUTY_ROLES = [
@@ -190,7 +194,7 @@ const DUTY_ROLES = [
   { id: "camera-early", label: "Camera Watch",   time: "8:30 – 10:00 AM",    icon: "📷", color: "#6E9EC8" },
   { id: "gate-late",    label: "At the Gate",    time: "9:00 – 10:30 AM",    icon: "🚪", color: "#C8936E" },
   { id: "camera-late",  label: "Camera Watch",   time: "10:00 AM – End",     icon: "📷", color: "#9E6EC8" },
-  { id: "patrol",       label: "Patrol In & Out", time: "Throughout Service", icon: "🛡️", color: "#7acd7a" },
+  { id: "patrol",       label: "Patrol / Car Park", time: "Throughout Service", icon: "🛡️", color: "#7acd7a" },
 ];
 
 const C = {
@@ -203,46 +207,6 @@ const C = {
 // ─── ROSTER ──────────────────────────────────────────────────────────────────
 const ORD = n => { const s = ["th","st","nd","rd"], v = n%100; return n+(s[(v-20)%10]||s[v]||s[0]); };
 const MON = m => ["January","February","March","April","May","June","July","August","September","October","November","December"][m];
-
-function getSundaysInQ(qs, yr) {
-  const out = [];
-  for (let m = qs; m < qs + 3; m++) {
-    const d = new Date(yr, m, 1);
-    while (d.getDay() !== 0) d.setDate(d.getDate() + 1);
-    while (d.getMonth() === m) { out.push({ dateNum: d.getDate(), month: m, year: yr }); d.setDate(d.getDate() + 7); }
-  }
-  return out;
-}
-
-function seededShuffle(arr, seed) {
-  const a = [...arr]; let s = seed;
-  for (let i = a.length - 1; i > 0; i--) {
-    s = (s * 1664525 + 1013904223) & 0xffffffff;
-    const j = Math.abs(s) % (i + 1);
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-}
-
-function genQuarter(label, qs, yr, memberIds) {
-  const sundays = getSundaysInQ(qs, yr);
-  const ids = seededShuffle(memberIds, yr * 100 + qs + 7);
-  const mmap = {};
-  sundays.forEach(s => { if (!mmap[s.month]) mmap[s.month] = []; mmap[s.month].push(s); });
-  return {
-    quarter: label,
-    months: Object.entries(mmap).map(([mk, days]) => ({
-      label: `${MON(+mk)} ${yr}`,
-      sundays: days.map((s, si) => {
-        const p = n => ids[(si * 5 + n) % ids.length];
-        return {
-          date: `Sunday ${ORD(s.dateNum)} ${MON(s.month)}`, dateNum: s.dateNum, month: s.month, year: s.year,
-          slots: { "gate-early": [[p(0), p(1)]], "camera-early": [[p(2)], [p(3)]], "gate-late": [[p(4), p(5)]], "camera-late": [[p(6)], [p(7)]], "patrol": [[p(8)]] }
-        };
-      })
-    }))
-  };
-}
 
 const Q1_2025 = {
   quarter: "Q1 2025",
@@ -269,20 +233,43 @@ const Q1_2025 = {
   ]
 };
 
-// Rosters generate automatically from Q2 2025 through next quarter — never run out.
-const QUARTERS = {};
-function buildQuarters() {
-  Object.keys(QUARTERS).forEach(k => delete QUARTERS[k]);
-  QUARTERS["Q1-2025"] = Q1_2025;
-  const now = new Date();
-  const lastIdx = now.getFullYear() * 4 + Math.floor(now.getMonth() / 3) + 1; // next quarter
-  for (let idx = 2025 * 4 + 1; idx <= lastIdx; idx++) {
-    const yr = Math.floor(idx / 4), q = idx % 4;
-    const ids = idx <= 2026 * 4 ? LEGACY_ROSTER_IDS : TEAM_CONFIG.map(t => t.id);
-    QUARTERS[`Q${q + 1}-${yr}`] = genQuarter(`Q${q + 1} ${yr}`, q * 3, yr, ids);
-  }
+// QUARTERS = legacy Q1 2025 + published months from the server (used by reports/stats).
+const QUARTERS = { "Q1-2025": Q1_2025 };
+
+const pad2 = n => String(n).padStart(2, "0");
+const isoDate = d => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const parseIso = iso => { const [y, m, d] = iso.slice(0, 10).split("-").map(Number); return new Date(y, m - 1, d); };
+
+// Server roster → months with Sundays in the app's slot shape.
+function buildRosterMonths(roster) {
+  const roles = roster.roles || [];
+  return (roster.months || []).map(mo => {
+    const start = parseIso(mo.month);
+    const byDate = {};
+    (roster.assignments || []).filter(a => a.service_date.slice(0, 7) === mo.month.slice(0, 7)).forEach(a => {
+      (byDate[a.service_date] = byDate[a.service_date] || []).push(a);
+    });
+    const sundays = Object.keys(byDate).sort().map(iso => {
+      const d = parseIso(iso), rows = byDate[iso];
+      const seats = {}, slots = {};
+      roles.forEach(r => {
+        seats[r.id] = Array.from({ length: r.seats }, (_, i) => rows.find(x => x.role_id === r.id && x.seat === i + 1)?.member_id || null);
+        const ids = seats[r.id].filter(Boolean);
+        slots[r.id] = ids.length ? [ids] : [];
+      });
+      return { iso, date: `Sunday ${ORD(d.getDate())} ${MON(d.getMonth())}`, dateNum: d.getDate(), month: d.getMonth(), year: d.getFullYear(), slots, seats };
+    });
+    const unfilled = sundays.reduce((n, su) => n + Object.values(su.seats).flat().filter(x => !x).length, 0);
+    return { key: mo.month.slice(0, 7), month: mo.month, status: mo.status, label: `${MON(start.getMonth())} ${start.getFullYear()}`, sundays, unfilled, publishedBy: mo.published_by };
+  });
 }
-buildQuarters();
+
+function applyRosterToQuarters(months) {
+  Object.keys(QUARTERS).forEach(k => { if (k !== "Q1-2025") delete QUARTERS[k]; });
+  months.filter(m => m.status === "published").forEach(m => {
+    QUARTERS[m.key] = { quarter: m.label, months: [{ label: m.label, sundays: m.sundays }] };
+  });
+}
 
 function findTodayRoster() {
   const n = new Date(), d = n.getDate(), m = n.getMonth(), y = n.getFullYear();
@@ -515,6 +502,263 @@ function MonthlyTab({ allClockEvents, activeIncidents }) {
 }
 
 // ─── MAIN APP ─────────────────────────────────────────────────────────────────
+// ─── ROSTER TAB ───────────────────────────────────────────────────────────────
+const chipStyle = (on, color = C.gold) => ({ background: on ? "#1e1608" : C.surface, border: `1px solid ${on ? color : C.border}`, color: on ? color : C.dim, padding: "5px 10px", borderRadius: 7, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 11 });
+const btnStyle = color => ({ background: "#141208", border: `1px solid ${color}`, color, padding: "8px 12px", borderRadius: 8, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 11, fontWeight: "bold" });
+const roleMeta = id => DUTY_ROLES.find(r => r.id === id) || { label: id, icon: "•", color: C.gold, time: "" };
+
+function RosterTab({ months, roles, isAdmin, me, clockedIn, team, onAssign, onGenerate, onPublish }) {
+  const [sel, setSel] = useState(null);
+  const [picker, setPicker] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const now = new Date();
+  const nowKey = isoDate(now).slice(0, 7);
+  const nextMonth = isoDate(new Date(now.getFullYear(), now.getMonth() + 1, 1));
+  const keys = months.map(m => m.key);
+  const selKey = sel && keys.includes(sel) ? sel : keys.includes(nowKey) ? nowKey : keys[keys.length - 1];
+  const mo = months.find(m => m.key === selKey);
+  const name = id => getMember(id)?.name || id;
+
+  const run = async fn => {
+    setBusy(true);
+    try { await fn(); }
+    catch (e) { alert(e.message === "already_published" ? "Unpublish this month first, then regenerate." : "Failed: " + e.message); }
+    setBusy(false);
+  };
+
+  const candidates = () => {
+    if (!picker || !team || !mo) return [];
+    const su = mo.sundays.find(s => s.iso === picker.iso);
+    const wk = Math.floor((su.dateNum - 1) / 7) + 1;
+    const role = roles.find(r => r.id === picker.roleId) || {};
+    const monthCount = id => mo.sundays.reduce((c, s) => c + Object.values(s.seats).flat().filter(x => x === id).length, 0);
+    return team.filter(t => t.active).map(t => {
+      const issues = [];
+      if (!t.sundays.includes(wk)) issues.push(`not on ${ORD(wk)} Sundays`);
+      if (t.unavailable.some(u => u.day === picker.iso)) issues.push("away that day");
+      const other = Object.entries(su.seats).find(([rid, ids]) => rid !== picker.roleId && ids.includes(t.id));
+      if (other) issues.push(`already on ${roleMeta(other[0]).label}`);
+      if (role.needs_camera && !t.camera_ok) issues.push("not camera-trained");
+      if (t.fixed_role && t.fixed_role !== role.id) issues.push(`fixed to ${roleMeta(t.fixed_role).label}`);
+      const c = monthCount(t.id);
+      if (c >= t.max_per_month && picker.current !== t.id) issues.push(`${c}/${t.max_per_month} this month`);
+      return { ...t, issues, c };
+    }).sort((a, b) => a.issues.length - b.issues.length || a.c - b.c || a.name.localeCompare(b.name));
+  };
+
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 5, marginBottom: 10, flexWrap: "wrap" }}>
+        {months.map(m => (
+          <button key={m.key} onClick={() => setSel(m.key)} style={chipStyle(m.key === selKey, m.status === "draft" ? C.amber : C.gold)}>
+            {m.label}{m.status === "draft" ? " · Draft" : ""}
+          </button>
+        ))}
+        {isAdmin && !keys.includes(nextMonth.slice(0, 7)) && (
+          <button disabled={busy} onClick={() => run(async () => { await onGenerate(nextMonth); setSel(nextMonth.slice(0, 7)); })} style={chipStyle(false, C.green)}>+ Draft {MON(parseIso(nextMonth).getMonth())}</button>
+        )}
+      </div>
+
+      {!mo && <div style={{ fontSize: 12, color: C.muted, padding: 16, textAlign: "center" }}>No roster published yet.</div>}
+
+      {mo && isAdmin && (
+        <div style={{ background: mo.status === "draft" ? "#1a1a08" : "#0f1a0f", border: `1px solid ${mo.status === "draft" ? "#5a5a18" : "#2a4a2a"}`, borderRadius: 10, padding: "9px 11px", marginBottom: 10 }}>
+          <div style={{ fontSize: 11, color: mo.status === "draft" ? C.amber : C.green, fontWeight: "bold", marginBottom: 3 }}>
+            {mo.status === "draft" ? "📝 Draft — only admins can see this" : `✓ Published${mo.publishedBy ? " · " + mo.publishedBy : ""}`}
+          </div>
+          <div style={{ fontSize: 10, color: C.muted, marginBottom: 8 }}>
+            {mo.unfilled ? <span style={{ color: C.red }}>⚠ {mo.unfilled} seat(s) unfilled. </span> : "All seats filled. "}
+            Tap any name to change it.{mo.status === "published" ? " Members already see this month." : " Members get their month summary once published."}
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {mo.status === "draft" && <button disabled={busy} onClick={() => { if (confirm("Regenerate this draft? Your manual changes for remaining Sundays will be replaced.")) run(() => onGenerate(mo.month)); }} style={btnStyle(C.amber)}>↻ Regenerate</button>}
+            {mo.status === "draft" && <button disabled={busy} onClick={() => { if (confirm(`Publish ${mo.label}? Everyone on it will be notified.`)) run(() => onPublish(mo.month, true)); }} style={btnStyle(C.green)}>✓ Publish</button>}
+            {mo.status === "published" && <button disabled={busy} onClick={() => { if (confirm(`Unpublish ${mo.label}? Members will stop seeing it.`)) run(() => onPublish(mo.month, false)); }} style={btnStyle(C.red)}>Unpublish</button>}
+          </div>
+        </div>
+      )}
+
+      {mo && mo.sundays.map(su => {
+        const past = parseIso(su.iso) < new Date(new Date().toDateString());
+        return (
+          <div key={su.iso} style={{ background: C.surface, border: `1px solid ${C.border}`, borderLeft: `3px solid ${past ? C.border : C.gold}`, borderRadius: 10, marginBottom: 10, overflow: "hidden", opacity: past ? 0.6 : 1 }}>
+            <div style={{ background: "linear-gradient(135deg,#1a1508,#111008)", padding: "8px 12px", borderBottom: `1px solid ${C.border}`, display: "flex", justifyContent: "space-between" }}>
+              <div style={{ fontSize: 13, fontWeight: "bold", color: "#e8d8a0" }}>{su.date}</div>
+              <div style={{ fontSize: 9, color: C.dim }}>{past ? "DONE" : "SUNDAY"}</div>
+            </div>
+            <div style={{ padding: "7px 9px", display: "grid", gap: 5 }}>
+              {roles.map(role => {
+                const meta = roleMeta(role.id);
+                return (
+                  <div key={role.id} style={{ background: C.surface2, border: "1px solid #242018", borderRadius: 7, padding: "6px 10px", display: "flex", gap: 8 }}>
+                    <div style={{ fontSize: 13, flexShrink: 0, marginTop: 1 }}>{meta.icon}</div>
+                    <div style={{ flex: 1 }}>
+                      <div style={{ fontSize: 11, fontWeight: "bold", color: meta.color }}>{role.label}</div>
+                      <div style={{ fontSize: 9, color: C.dim, marginBottom: 4 }}>⏰ {meta.time}</div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                        {(su.seats[role.id] || []).map((id, i) => {
+                          const isMe = id === me.id, isIn = id && !!clockedIn[id];
+                          return (
+                            <button key={i} disabled={!isAdmin || past} onClick={() => setPicker({ iso: su.iso, roleId: role.id, seat: i + 1, current: id })}
+                              style={{ background: id ? "#0f0e0a" : "#2a1010", border: `1px solid ${id ? C.border : "#5a2a2a"}`, borderRadius: 5, padding: "3px 8px", fontSize: 11, fontFamily: "Georgia, serif", cursor: isAdmin && !past ? "pointer" : "default",
+                                color: !id ? C.red : isIn ? C.green : isMe ? C.gold : "#c0b080", fontWeight: isMe ? "bold" : "normal" }}>
+                              {id ? name(id) : "Unfilled"}{isAdmin && !past ? " ✎" : ""}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+
+      <div style={{ background: "#1a1508", border: `1px solid ${C.border}`, borderRadius: 10, padding: "10px 12px" }}>
+        <div style={{ fontSize: 10, color: C.gold, fontWeight: "bold", marginBottom: 4 }}>📌 Instructions</div>
+        <div style={{ fontSize: 10, color: C.muted, lineHeight: 1.9 }}>
+          • Collect the <strong style={{ color: "#e0c880" }}>scanner</strong> from security before <strong style={{ color: "#e0c880" }}>7:30 AM</strong><br />
+          • Can't make it? Give at least <strong style={{ color: "#e0c880" }}>one day's notice</strong> and request cover<br />
+          • Everyone should be ready to serve as <strong style={{ color: "#e0c880" }}>backup</strong> for any role<br />
+          • You may be assigned special duties outside this calendar
+        </div>
+      </div>
+
+      {picker && (
+        <Modal onClose={() => setPicker(null)}>
+          <div style={{ fontSize: 9, color: C.muted, textTransform: "uppercase", letterSpacing: 2, marginBottom: 2 }}>Assign · {mo.sundays.find(s => s.iso === picker.iso)?.date}</div>
+          <div style={{ fontSize: 15, fontWeight: "bold", color: C.gold, marginBottom: 10 }}>{roleMeta(picker.roleId).label} — {roleMeta(picker.roleId).time}</div>
+          {!team && <div style={{ fontSize: 11, color: C.muted }}>Loading team…</div>}
+          <div style={{ maxHeight: 360, overflowY: "auto", display: "grid", gap: 5 }}>
+            <button onClick={() => run(async () => { await onAssign(picker.iso, picker.roleId, picker.seat, null); setPicker(null); })} style={{ ...btnStyle(C.red), textAlign: "left" }}>✕ Leave seat empty</button>
+            {candidates().map(t => (
+              <button key={t.id} onClick={() => run(async () => { await onAssign(picker.iso, picker.roleId, picker.seat, t.id); setPicker(null); })}
+                style={{ background: t.id === picker.current ? "#1e1608" : C.surface, border: `1px solid ${t.issues.length ? "#4a2a1a" : "#2a4a2a"}`, borderRadius: 8, padding: "7px 10px", cursor: "pointer", textAlign: "left", fontFamily: "Georgia, serif" }}>
+                <div style={{ fontSize: 12, color: t.issues.length ? "#b09070" : C.green }}>{t.name}{t.id === picker.current ? " (current)" : ""} <span style={{ fontSize: 9, color: C.dim }}>· {t.c} this month</span></div>
+                {t.issues.length > 0 && <div style={{ fontSize: 9, color: C.red, marginTop: 1 }}>⚠ {t.issues.join(" · ")}</div>}
+              </button>
+            ))}
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+// ─── TEAM TAB (admin: availability, skills, members, PINs) ────────────────────
+function TeamTab({ team, roles, onSave, onAway, onResetPin, onAdd }) {
+  const [open, setOpen] = useState(null);
+  const [form, setForm] = useState(null);
+  const [awayDate, setAwayDate] = useState("");
+  const [tempPin, setTempPin] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [newM, setNewM] = useState({ id: "", name: "", temp_pin: "" });
+  const [busy, setBusy] = useState(false);
+
+  const run = async fn => {
+    setBusy(true);
+    try { await fn(); return true; }
+    catch (e) { alert(({ bad_request: "Check the details and try again.", need_an_admin: "At least one admin is required.", weak_pin: "PIN must be 4 digits." })[e.message] || "Failed: " + e.message); return false; }
+    finally { setBusy(false); }
+  };
+  const edit = m => {
+    if (open === m.id) { setOpen(null); return; }
+    setOpen(m.id); setAwayDate(""); setTempPin("");
+    setForm({ id: m.id, name: m.name, role: m.role, active: m.active, camera_ok: m.camera_ok, sundays: [...m.sundays], max_per_month: m.max_per_month, fixed_role: m.fixed_role || "" });
+  };
+  const toggleSunday = n => setForm(f => ({ ...f, sundays: f.sundays.includes(n) ? f.sundays.filter(x => x !== n) : [...f.sundays, n].sort() }));
+  const label = { fontSize: 10, color: C.muted, marginBottom: 4, marginTop: 10 };
+  const input = { width: "100%", boxSizing: "border-box", background: "#0a0908", border: `1px solid ${C.border}`, color: C.text, padding: "8px 10px", borderRadius: 7, fontFamily: "Georgia, serif", fontSize: 12 };
+
+  if (!team) return <div style={{ fontSize: 12, color: C.muted, padding: 16, textAlign: "center" }}>Loading team…</div>;
+
+  return (
+    <div>
+      <div style={{ fontSize: 10, color: C.muted, marginBottom: 10, lineHeight: 1.6 }}>
+        Set who can serve which Sundays (for members in other departments), camera training, monthly limit and dates away. The roster generator follows these rules.
+      </div>
+      {team.map(m => (
+        <div key={m.id} style={{ background: C.surface, border: `1px solid ${open === m.id ? C.gold : C.border}`, borderRadius: 10, marginBottom: 7, opacity: m.active ? 1 : 0.55 }}>
+          <div onClick={() => edit(m)} style={{ padding: "9px 11px", cursor: "pointer" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ fontSize: 13, fontWeight: "bold", color: m.role === "admin" ? C.gold : C.text }}>{m.name} <span style={{ fontSize: 9, color: C.dim }}>({m.id})</span></div>
+              <div style={{ fontSize: 11 }}>{m.has_push ? "🔔" : "🔕"}{m.must_change_pin ? " 🔑" : ""}{m.locked ? " 🔒" : ""}</div>
+            </div>
+            <div style={{ fontSize: 9, color: C.dim, marginTop: 3 }}>
+              {!m.active && "INACTIVE · "}{m.role === "admin" && "Admin · "}{m.camera_ok && "📷 Camera · "}
+              {m.fixed_role && `Fixed: ${roleMeta(m.fixed_role).label} · `}
+              Sundays {m.sundays.length === 5 ? "all" : m.sundays.length ? m.sundays.map(ORD).join(", ") : "none"} · max {m.max_per_month}/mo
+              {m.unavailable.length > 0 && ` · away ${m.unavailable.length} date(s)`}
+            </div>
+          </div>
+          {open === m.id && form && (
+            <div style={{ padding: "0 11px 11px", borderTop: `1px solid ${C.border}` }}>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+                <button onClick={() => setForm(f => ({ ...f, active: !f.active }))} style={chipStyle(form.active, C.green)}>{form.active ? "✓ Active" : "Inactive"}</button>
+                <button onClick={() => setForm(f => ({ ...f, camera_ok: !f.camera_ok }))} style={chipStyle(form.camera_ok, C.blue)}>📷 Camera {form.camera_ok ? "✓" : "✗"}</button>
+                <button onClick={() => setForm(f => ({ ...f, role: f.role === "admin" ? "member" : "admin" }))} style={chipStyle(form.role === "admin")}>Admin {form.role === "admin" ? "✓" : "✗"}</button>
+              </div>
+              <div style={label}>Available on these Sundays of the month</div>
+              <div style={{ display: "flex", gap: 5 }}>
+                {[1, 2, 3, 4, 5].map(n => <button key={n} onClick={() => toggleSunday(n)} style={{ ...chipStyle(form.sundays.includes(n), C.green), flex: 1, padding: "7px 0" }}>{ORD(n)}</button>)}
+              </div>
+              <div style={label}>Maximum duties per month</div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <button onClick={() => setForm(f => ({ ...f, max_per_month: Math.max(0, f.max_per_month - 1) }))} style={chipStyle(false)}>−</button>
+                <div style={{ fontSize: 15, color: C.gold, minWidth: 24, textAlign: "center" }}>{form.max_per_month}</div>
+                <button onClick={() => setForm(f => ({ ...f, max_per_month: Math.min(5, f.max_per_month + 1) }))} style={chipStyle(false)}>+</button>
+              </div>
+              <div style={label}>Fixed role (always this role when on duty)</div>
+              <select value={form.fixed_role} onChange={e => setForm(f => ({ ...f, fixed_role: e.target.value }))} style={input}>
+                <option value="">None — any role</option>
+                {roles.map(r => <option key={r.id} value={r.id}>{r.label} — {roleMeta(r.id).time}</option>)}
+              </select>
+              <button disabled={busy} onClick={() => run(() => onSave(form))} style={{ ...btnStyle(C.gold), width: "100%", marginTop: 12 }}>✓ Save {form.name}</button>
+
+              <div style={label}>Dates away</div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input type="date" value={awayDate} onChange={e => setAwayDate(e.target.value)} style={{ ...input, flex: 1 }} />
+                <button disabled={busy || !awayDate} onClick={() => run(async () => { await onAway(m.id, awayDate, true); setAwayDate(""); })} style={btnStyle(C.amber)}>Add</button>
+              </div>
+              {m.unavailable.map(u => (
+                <div key={u.day} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "#c0a870", marginTop: 5 }}>
+                  <span>📵 {fDL(u.day + "T12:00:00")}{u.note ? ` — ${u.note}` : ""}</span>
+                  <button onClick={() => run(() => onAway(m.id, u.day, false))} style={{ background: "transparent", border: "none", color: C.red, cursor: "pointer" }}>✕</button>
+                </div>
+              ))}
+
+              <div style={label}>Reset PIN (member must change it at next login)</div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input type="text" inputMode="numeric" maxLength={4} placeholder="Temp PIN" value={tempPin} onChange={e => setTempPin(e.target.value.replace(/\D/g, ""))} style={{ ...input, flex: 1 }} />
+                <button disabled={busy || tempPin.length !== 4} onClick={() => run(async () => { await onResetPin(m.id, tempPin); alert(`PIN reset. Give ${m.name} the temporary PIN ${tempPin} privately.`); setTempPin(""); })} style={btnStyle(C.red)}>Reset</button>
+              </div>
+            </div>
+          )}
+        </div>
+      ))}
+
+      {!adding && <button onClick={() => setAdding(true)} style={{ ...btnStyle(C.green), width: "100%", marginTop: 6 }}>+ Add member</button>}
+      {adding && (
+        <div style={{ background: C.surface, border: `1px solid ${C.green}`, borderRadius: 10, padding: 11, marginTop: 6 }}>
+          <div style={{ fontSize: 12, color: C.green, fontWeight: "bold" }}>New member</div>
+          <div style={label}>Name</div>
+          <input value={newM.name} onChange={e => setNewM(v => ({ ...v, name: e.target.value }))} style={input} placeholder="e.g. Solomon" />
+          <div style={label}>Short code (1–4 letters, as on the paper roster)</div>
+          <input value={newM.id} onChange={e => setNewM(v => ({ ...v, id: e.target.value.replace(/[^A-Za-z]/g, "").slice(0, 4) }))} style={input} placeholder="e.g. So" />
+          <div style={label}>Temporary PIN (they change it at first login)</div>
+          <input value={newM.temp_pin} inputMode="numeric" maxLength={4} onChange={e => setNewM(v => ({ ...v, temp_pin: e.target.value.replace(/\D/g, "") }))} style={input} placeholder="4 digits" />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 12 }}>
+            <button onClick={() => setAdding(false)} style={btnStyle(C.dim)}>Cancel</button>
+            <button disabled={busy} onClick={async () => { if (await run(() => onAdd(newM))) { setAdding(false); setNewM({ id: "", name: "", temp_pin: "" }); } }} style={btnStyle(C.green)}>✓ Add</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function MainApp() {
   // Auth
   const [members, setMembers] = useState([]);
@@ -538,8 +782,9 @@ function MainApp() {
   // UI
   const [tab, setTab] = useState("home");
   const [currentTime, setCurrentTime] = useState(new Date());
-  const [rosterQ, setRosterQ] = useState("Q1-2025");
-  const [rosterMonth, setRosterMonth] = useState(0);
+  const [roster, setRoster] = useState({ roles: [], months: [], assignments: [] });
+  const [rosterMonths, setRosterMonths] = useState([]);
+  const [teamData, setTeamData] = useState(null);
   const [reportData, setReportData] = useState(null);
   const [netError, setNetError] = useState(null);
   const [notifPermission, setNotifPermission] = useState(typeof Notification !== "undefined" ? Notification.permission : "default");
@@ -605,6 +850,11 @@ function MainApp() {
     };
   }, []);
 
+  useEffect(() => {
+    if (loggedIn?.role === "admin" && (tab === "team" || tab === "roster")) loadTeam();
+    if (loggedIn && tab === "roster") loadRoster().catch(() => {});
+  }, [tab, loggedIn?.id]);
+
   // ── LOAD & INIT ──
   const loggedInRef = useRef(null);
   useEffect(() => { loggedInRef.current = loggedIn; }, [loggedIn]);
@@ -619,9 +869,6 @@ function MainApp() {
       const n = new Date();
       if (n.getDay() === 0 && n.getHours() === 14 && n.getMinutes() === 0 && n.getSeconds() < 5) buildReport();
     }, 1000);
-    const n = new Date();
-    const qk = `Q${Math.floor(n.getMonth() / 3) + 1}-${n.getFullYear()}`;
-    if (QUARTERS[qk]) { setRosterQ(qk); setRosterMonth(n.getMonth() % 3); }
     const onExpired = () => { stopSync(); clearSession(); setLoggedIn(null); setLoginStep("select"); };
     const onVisible = () => { if (document.visibilityState === "visible" && getToken()) syncOnce(); };
     window.addEventListener("lsc:session-expired", onExpired);
@@ -660,6 +907,7 @@ function MainApp() {
     try {
       const d = await api.load();
       applyAll(d);
+      await loadRoster().catch(() => {});
       setLoggedIn(d.me);
       saveSession(getToken(), d.me);
       if (d.me.must_change_pin) setChangePinModal("forced");
@@ -737,7 +985,7 @@ function MainApp() {
     stopSync();
     msgPollRef.current = setInterval(syncOnce, 2000);
     fullPollRef.current = setInterval(async () => {
-      try { applyAll(await api.load()); } catch (_) {}
+      try { applyAll(await api.load()); await loadRoster(); } catch (_) {}
     }, 30000);
   }
 
@@ -773,6 +1021,24 @@ function MainApp() {
   function stopAlarmLoop() {
     if (emergencyTimerRef.current) { clearInterval(emergencyTimerRef.current); clearTimeout(emergencyTimerRef.current); }
     emergencyTimerRef.current = null;
+  }
+
+  async function loadRoster() {
+    const n = new Date();
+    const r = await api.rosterGet(isoDate(new Date(n.getFullYear(), n.getMonth() - 3, 1)), isoDate(new Date(n.getFullYear(), n.getMonth() + 1, 1)));
+    const months = buildRosterMonths(r);
+    applyRosterToQuarters(months);
+    setRoster(r);
+    setRosterMonths(months);
+  }
+
+  async function loadTeam() {
+    try { setTeamData(await api.team()); } catch (_) {}
+  }
+
+  async function refreshMembers() {
+    const list = await api.members();
+    setTeam(list); setMembers(list);
   }
 
   async function handleLogin(res) {
@@ -1024,8 +1290,18 @@ function MainApp() {
   const activeIncidents = IS_DEMO ? demoIncidents : incidents;
   const activeSpecialEvents = IS_DEMO ? demoSpecialEvents : specialEvents;
   const allClockEvents = IS_DEMO ? demoClockEvents : clockEvents;
-  const currentQ = QUARTERS[rosterQ];
-  const currentMonthData = currentQ?.months[rosterMonth];
+  // Next published duty for me (home card).
+  const todayIso = isoDate(new Date());
+  const myNextDuty = (() => {
+    if (!loggedIn) return null;
+    for (const mo of rosterMonths.filter(m => m.status === "published"))
+      for (const su of mo.sundays) {
+        if (su.iso < todayIso) continue;
+        const mine = Object.entries(su.seats).filter(([, ids]) => ids.includes(loggedIn.id));
+        if (mine.length) return { su, duties: mine.map(([rid, ids]) => ({ rid, partners: ids.filter(x => x && x !== loggedIn.id).map(x => getMember(x)?.name || x) })) };
+      }
+    return null;
+  })();
 
   // ── SCREENS ──
 
@@ -1094,7 +1370,7 @@ function MainApp() {
 
   // ── MAIN UI ──
   const memberTabs = [{ key: "home", label: "Home", icon: "🏠" }, { key: "roster", label: "Roster", icon: "📅" }, { key: "chat", label: "Chat", icon: "💬" }, { key: "incidents", label: "Incident", icon: "⚠️" }, { key: "myprofile", label: "Profile", icon: "👤" }];
-  const adminTabs = [{ key: "home", label: "Home", icon: "🏠" }, { key: "roster", label: "Roster", icon: "📅" }, { key: "overview", label: "Overview", icon: "👁" }, { key: "chat", label: "Chat", icon: "💬" }, { key: "incidents", label: "Incidents", icon: "⚠️" }, { key: "report", label: "Report", icon: "📊" }, { key: "monthly", label: "Monthly", icon: "📈" }, { key: "notice", label: "Notice", icon: "📢" }, { key: "events", label: "Events", icon: "🗓" }];
+  const adminTabs = [{ key: "home", label: "Home", icon: "🏠" }, { key: "roster", label: "Roster", icon: "📅" }, { key: "overview", label: "Overview", icon: "👁" }, { key: "chat", label: "Chat", icon: "💬" }, { key: "incidents", label: "Incidents", icon: "⚠️" }, { key: "report", label: "Report", icon: "📊" }, { key: "monthly", label: "Monthly", icon: "📈" }, { key: "notice", label: "Notice", icon: "📢" }, { key: "events", label: "Events", icon: "🗓" }, { key: "team", label: "Team", icon: "👥" }];
   const tabs = isAdmin ? adminTabs : memberTabs;
 
   return (
@@ -1152,6 +1428,16 @@ function MainApp() {
         {/* ══ HOME ══ */}
         {tab === "home" && (
           <div>
+            {myNextDuty && (
+              <div onClick={() => setTab("roster")} style={{ background: "linear-gradient(135deg,#1a1508,#221a08)", border: `1px solid ${C.gold}`, borderRadius: 10, padding: "10px 12px", marginBottom: 11, cursor: "pointer" }}>
+                <div style={{ fontSize: 10, color: C.gold, fontWeight: "bold", marginBottom: 4 }}>🛡️ Your next duty · {myNextDuty.su.iso === todayIso ? "TODAY" : myNextDuty.su.date}</div>
+                {myNextDuty.duties.map(d => (
+                  <div key={d.rid} style={{ fontSize: 12, color: "#e8d8a0", lineHeight: 1.6 }}>
+                    {roleMeta(d.rid).icon} {roleMeta(d.rid).label} · {roleMeta(d.rid).time}{d.partners.length ? <span style={{ color: C.muted }}> · with {d.partners.join(" & ")}</span> : null}
+                  </div>
+                ))}
+              </div>
+            )}
             {activeAnnouncements.length > 0 && (
               <div style={{ background: "linear-gradient(135deg,#0a1218,#0e1820)", border: "1px solid #1a3a4a", borderRadius: 10, padding: "10px 12px", marginBottom: 11 }}>
                 <div style={{ fontSize: 10, color: C.blue, fontWeight: "bold", marginBottom: 5 }}>📢 Notice Board</div>
@@ -1249,52 +1535,19 @@ function MainApp() {
 
         {/* ══ ROSTER ══ */}
         {tab === "roster" && (
-          <div>
-            <div style={{ display: "flex", gap: 5, marginBottom: 8, flexWrap: "wrap" }}>
-              {Object.entries(QUARTERS).map(([key, q]) => (
-                <button key={key} onClick={() => { setRosterQ(key); setRosterMonth(0); }} style={{ background: rosterQ === key ? "#1e1608" : C.surface, border: `1px solid ${rosterQ === key ? C.gold : C.border}`, color: rosterQ === key ? C.gold : C.dim, padding: "5px 10px", borderRadius: 7, cursor: "pointer", fontSize: 10, fontFamily: "Georgia, serif" }}>{q.quarter}</button>
-              ))}
-            </div>
-            <div style={{ display: "flex", gap: 5, marginBottom: 12, flexWrap: "wrap" }}>
-              {currentQ?.months.map((mo, i) => (
-                <button key={i} onClick={() => setRosterMonth(i)} style={{ background: rosterMonth === i ? "#1e1608" : C.surface, border: `1px solid ${rosterMonth === i ? C.gold : C.border}`, color: rosterMonth === i ? C.gold : C.dim, padding: "5px 10px", borderRadius: 7, cursor: "pointer", fontSize: 10, fontFamily: "Georgia, serif" }}>{mo.label.split(" ")[0]}</button>
-              ))}
-            </div>
-            {currentMonthData?.sundays.map((sunday, si) => (
-              <div key={si} style={{ background: C.surface, border: `1px solid ${C.border}`, borderLeft: `3px solid ${C.gold}`, borderRadius: 10, marginBottom: 10, overflow: "hidden" }}>
-                <div style={{ background: "linear-gradient(135deg,#1a1508,#111008)", padding: "8px 12px", borderBottom: `1px solid ${C.border}`, display: "flex", justifyContent: "space-between" }}>
-                  <div style={{ fontSize: 13, fontWeight: "bold", color: "#e8d8a0" }}>{sunday.date}</div>
-                  <div style={{ fontSize: 9, color: C.dim }}>SUNDAY</div>
-                </div>
-                <div style={{ padding: "7px 9px", display: "grid", gap: 5 }}>
-                  {DUTY_ROLES.map(role => {
-                    const pairs = sunday.slots[role.id] || [];
-                    if (!pairs.length) return null;
-                    return (
-                      <div key={role.id} style={{ background: C.surface2, border: "1px solid #242018", borderRadius: 7, padding: "6px 10px", display: "flex", gap: 8 }}>
-                        <div style={{ fontSize: 13, flexShrink: 0, marginTop: 1 }}>{role.icon}</div>
-                        <div style={{ flex: 1 }}>
-                          <div style={{ fontSize: 11, fontWeight: "bold", color: role.color }}>{role.label}</div>
-                          <div style={{ fontSize: 9, color: C.dim, marginBottom: 4 }}>⏰ {role.time}</div>
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                            {pairs.map((pair, pi) => (
-                              <div key={pi} style={{ background: "#0f0e0a", border: `1px solid ${C.border}`, borderRadius: 5, padding: "2px 7px", fontSize: 11 }}>
-                                {pair.map((id, ai) => { const m = getMember(id); const isMe = id === loggedIn.id; const isIn = !!clockedIn[id]; return <span key={ai} style={{ color: isIn ? C.green : isMe ? C.gold : "#c0b080", fontWeight: isMe ? "bold" : "normal" }}>{isIn ? "✓ " : ""}{m?.name || id}{ai < pair.length - 1 ? " / " : ""}</span>; })}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-            <div style={{ background: "#1a1508", border: `1px solid ${C.border}`, borderRadius: 10, padding: "10px 12px" }}>
-              <div style={{ fontSize: 10, color: C.gold, fontWeight: "bold", marginBottom: 4 }}>📌 Instructions</div>
-              <div style={{ fontSize: 10, color: C.muted, lineHeight: 1.9 }}>• Collect <strong style={{ color: "#e0c880" }}>scanner</strong> before <strong style={{ color: "#e0c880" }}>7:30 AM</strong><br />• <strong style={{ color: "#e0c880" }}>One day</strong> advance notice for unavailability<br />• All members prepare as <strong style={{ color: "#e0c880" }}>backup</strong></div>
-            </div>
-          </div>
+          <RosterTab months={rosterMonths} roles={roster.roles} isAdmin={isAdmin} me={loggedIn} clockedIn={clockedIn} team={teamData}
+            onAssign={async (date, role, seat, memberId) => { await api.rosterAssign(date, role, seat, memberId); await loadRoster(); }}
+            onGenerate={async month => { const r = await api.rosterGenerate(month); await loadRoster(); if (r.unfilled) alert(`Draft created. ${r.unfilled} seat(s) couldn't be filled under the current availability rules.`); }}
+            onPublish={async (month, publish) => { await api.rosterPublish(month, publish); await loadRoster(); }} />
+        )}
+
+        {/* ══ TEAM (admin) ══ */}
+        {tab === "team" && isAdmin && (
+          <TeamTab team={teamData} roles={roster.roles}
+            onSave={async form => { await api.memberSave(form); await Promise.all([loadTeam(), refreshMembers()]); }}
+            onAway={async (memberId, day, away) => { await api.unavailableSet(memberId, day, away); await loadTeam(); }}
+            onResetPin={async (memberId, pin) => { await api.resetPin(memberId, pin); await loadTeam(); }}
+            onAdd={async m => { await api.memberSave({ ...m, role: "member" }); await Promise.all([loadTeam(), refreshMembers()]); }} />
         )}
 
         {/* ══ ADMIN OVERVIEW ══ */}
