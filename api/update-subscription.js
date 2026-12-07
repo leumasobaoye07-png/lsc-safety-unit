@@ -1,8 +1,9 @@
 // api/update-subscription.js — called by the service worker when the browser
 // rotates a push subscription. Knowing the old endpoint authorises the swap.
 
-const { SUPABASE_ANON_KEY } = process.env;
-const SUPABASE_URL = new URL(process.env.SUPABASE_URL.trim()).origin;
+// Same public values as index.html; all access is checked inside the lsc_* functions.
+const SUPABASE_URL = 'https://rpgskgleoltfaiadeyot.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_ka3e0ngwN0PeLMeRYqgD6w_1FrDeiVW';
 
 module.exports = async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
