@@ -126,6 +126,8 @@ const api = {
   memberSave: p => rpc("lsc_member_save", { p_token: getToken(), p }),
   unavailableSet: (memberId, day, away, note) => rpc("lsc_unavailable_set", { p_token: getToken(), p_member: memberId, p_day: day, p_away: away, p_note: note || null }),
   resetPin: (memberId, pin) => rpc("lsc_reset_pin", { p_token: getToken(), p_member_id: memberId, p_temp_pin: pin }),
+  admin: (action, payload = {}) => rpc("lsc_admin", { p_token: getToken(), p_action: action, p: payload }),
+  attendanceList: (limit = 60) => rpc("lsc_attendance_list", { p_token: getToken(), p_limit: limit }),
 };
 
 // Last member to sign in on this device, for the one-tap "Continue as" shortcut. Never the PIN.
@@ -766,7 +768,122 @@ function RosterTab({ months, roles, isAdmin, me, clockedIn, team, onAssign, onGe
 }
 
 // ─── TEAM TAB (admin: availability, skills, members, PINs) ────────────────────
-function TeamTab({ team, roles, onSave, onAway, onResetPin, onAdd }) {
+// ─── ATTENDANCE — church headcount per service (men / women / children) ─────
+function AttendanceTab({ isAdmin, demo }) {
+  const today = new Date(Date.now() + 3600e3).toISOString().slice(0, 10); // Africa/Lagos (UTC+1)
+  const blank = { service_date: today, service: 1, men: "", women: "", children: "", note: "" };
+  const [rows, setRows] = useState(null);
+  const [form, setForm] = useState(blank);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const load = useCallback(async () => {
+    if (demo) { setRows(r => r || []); return; }
+    try { setRows(await api.attendanceList(60)); } catch (_) { setErr("Couldn't load counts. Check connection."); }
+  }, [demo]);
+  useEffect(() => { load(); }, [load]);
+
+  // Opening a date/service that already has a count loads it for correction.
+  const existing = (rows || []).find(r => r.service_date === form.service_date && r.service === form.service);
+  useEffect(() => {
+    if (existing) setForm(f => ({ ...f, men: String(existing.men), women: String(existing.women), children: String(existing.children), note: existing.note || "" }));
+    else setForm(f => ({ ...f, men: "", women: "", children: "", note: "" }));
+  }, [form.service_date, form.service, existing && existing.id, existing && existing.updated_at]); // eslint-disable-line
+
+  const num = v => v.replace(/\D/g, "").slice(0, 6);
+  const total = ["men", "women", "children"].reduce((a, k) => a + (parseInt(form[k], 10) || 0), 0);
+
+  async function save() {
+    setErr("");
+    if (!form.service_date || form.service_date > today) { setErr("Pick today or a past date."); return; }
+    if (total === 0) { setErr("Enter at least one count."); return; }
+    if (existing && !window.confirm(`Service ${form.service} on ${fDL(form.service_date + "T12:00:00")} already has a count of ${existing.total}.\n\nReplace it with ${total}?`)) return;
+    setBusy(true);
+    try {
+      const payload = { ...form, men: parseInt(form.men, 10) || 0, women: parseInt(form.women, 10) || 0, children: parseInt(form.children, 10) || 0 };
+      if (demo) {
+        const r = { ...payload, id: Date.now(), total, recorded_by: "Demo", updated_at: new Date().toISOString() };
+        setRows(prev => [r, ...(prev || []).filter(x => !(x.service_date === r.service_date && x.service === r.service))]);
+      } else {
+        const r = await api.admin("attendance_save", payload);
+        setRows(prev => [r, ...(prev || []).filter(x => x.id !== r.id)].sort((a, b) => b.service_date.localeCompare(a.service_date) || a.service - b.service));
+      }
+    } catch (e) { setErr(e.message === "bad_request" ? "Check the date and numbers." : "Save failed. Check connection."); }
+    finally { setBusy(false); }
+  }
+
+  async function remove(r) {
+    if (!window.confirm(`Delete the Service ${r.service} count for ${fDL(r.service_date + "T12:00:00")} (${r.total})?\n\nThis cannot be undone.`)) return;
+    try { if (!demo) await api.admin("attendance_delete", { id: r.id }); setRows(prev => prev.filter(x => x.id !== r.id)); }
+    catch (_) { alert("Delete failed. Check connection."); }
+  }
+
+  const label = { fontSize: 10, color: C.muted, display: "block", marginBottom: 3 };
+  const input = { width: "100%", boxSizing: "border-box", background: "#0a0908", border: `1px solid ${C.border}`, color: C.text, padding: "8px 10px", borderRadius: 7, fontFamily: "Georgia, serif", fontSize: 14 };
+
+  // Group saved rows by date: one card per Sunday with both services.
+  const byDate = [];
+  (rows || []).forEach(r => {
+    let g = byDate.find(x => x.date === r.service_date);
+    if (!g) byDate.push(g = { date: r.service_date, list: [] });
+    g.list.push(r);
+  });
+
+  return (
+    <div>
+      <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, padding: 13, marginBottom: 13 }}>
+        <div style={{ fontSize: 12, fontWeight: "bold", color: C.gold, marginBottom: 10 }}>🧮 Record Church Attendance</div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+          <div>
+            <label style={label}>Date</label>
+            <input type="date" max={today} value={form.service_date} onChange={e => setForm(f => ({ ...f, service_date: e.target.value }))} style={input} />
+          </div>
+          <div>
+            <label style={label}>Service</label>
+            <div style={{ display: "flex", gap: 5 }}>
+              {[1, 2].map(n => <button key={n} onClick={() => setForm(f => ({ ...f, service: n }))} style={{ ...chipStyle(form.service === n), flex: 1, padding: "8px 0" }}>{n === 1 ? "First" : "Second"}</button>)}
+            </div>
+          </div>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, marginBottom: 8 }}>
+          {[["men", "Men"], ["women", "Women"], ["children", "Children"]].map(([k, l]) => (
+            <div key={k}>
+              <label style={label}>{l}</label>
+              <input inputMode="numeric" value={form[k]} placeholder="0" onChange={e => setForm(f => ({ ...f, [k]: num(e.target.value) }))} style={{ ...input, textAlign: "center" }} />
+            </div>
+          ))}
+        </div>
+        <label style={label}>Note (optional)</label>
+        <input value={form.note} maxLength={500} onChange={e => setForm(f => ({ ...f, note: e.target.value }))} placeholder="e.g. Thanksgiving service" style={{ ...input, fontSize: 12, marginBottom: 10 }} />
+        <div style={{ textAlign: "center", fontSize: 12, color: C.muted, marginBottom: 8 }}>Total: <b style={{ color: C.gold, fontSize: 18 }}>{total}</b></div>
+        {err && <div style={{ fontSize: 11, color: C.red, marginBottom: 8, textAlign: "center" }}>{err}</div>}
+        <button disabled={busy} onClick={save} style={{ ...btnStyle(C.gold), width: "100%", padding: 10, fontSize: 12 }}>{busy ? "Saving…" : existing ? "✓ Update Count" : "✓ Save Count"}</button>
+      </div>
+
+      {rows === null && <div style={{ textAlign: "center", color: C.dim, fontSize: 12 }}>Loading…</div>}
+      {rows && rows.length === 0 && <div style={{ textAlign: "center", color: C.dim, fontSize: 12, padding: "16px 0" }}>No counts recorded yet.</div>}
+      {byDate.map(g => (
+        <div key={g.date} style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, padding: "10px 12px", marginBottom: 8 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+            <div style={{ fontSize: 12, fontWeight: "bold", color: C.text }}>{fDL(g.date + "T12:00:00")}</div>
+            <div style={{ fontSize: 12, color: C.gold, fontWeight: "bold" }}>{g.list.reduce((a, r) => a + r.total, 0)}</div>
+          </div>
+          {g.list.map(r => (
+            <div key={r.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "#c0a870", padding: "4px 0", borderTop: `1px solid ${C.border}` }}>
+              <div>
+                <div><b>{r.service === 1 ? "First" : "Second"}</b> · 👨 {r.men} · 👩 {r.women} · 🧒 {r.children} · <b style={{ color: C.gold }}>{r.total}</b></div>
+                <div style={{ fontSize: 9, color: C.dim }}>by {r.updated_by || r.recorded_by}{r.note ? ` — ${r.note}` : ""}</div>
+              </div>
+              {isAdmin && <button onClick={() => remove(r)} style={{ background: "transparent", border: "none", color: C.red, cursor: "pointer", fontSize: 12 }}>🗑</button>}
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function TeamTab({ team, roles, meId, onSave, onAway, onResetPin, onAdd, onArchive, onRestore }) {
   const [open, setOpen] = useState(null);
   const [form, setForm] = useState(null);
   const [awayDate, setAwayDate] = useState("");
@@ -774,11 +891,12 @@ function TeamTab({ team, roles, onSave, onAway, onResetPin, onAdd }) {
   const [adding, setAdding] = useState(false);
   const [newM, setNewM] = useState({ id: "", name: "", temp_pin: "" });
   const [busy, setBusy] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
 
   const run = async fn => {
     setBusy(true);
     try { await fn(); return true; }
-    catch (e) { alert(({ bad_request: "Check the details and try again.", need_an_admin: "At least one admin is required.", weak_pin: "PIN must be 4 digits." })[e.message] || "Failed: " + e.message); return false; }
+    catch (e) { alert(({ bad_request: "Check the details and try again.", need_an_admin: "At least one admin is required.", weak_pin: "PIN must be 4 digits.", cannot_archive_self: "You can't archive yourself.", already_archived: "Already archived." })[e.message] || "Failed: " + e.message); return false; }
     finally { setBusy(false); }
   };
   const edit = m => {
@@ -797,7 +915,7 @@ function TeamTab({ team, roles, onSave, onAway, onResetPin, onAdd }) {
       <div style={{ fontSize: 10, color: C.muted, marginBottom: 10, lineHeight: 1.6 }}>
         Set who can serve which Sundays (for members in other departments), camera training, monthly limit and dates away. The roster generator follows these rules.
       </div>
-      {team.map(m => (
+      {team.filter(m => !m.archived).map(m => (
         <div key={m.id} style={{ background: C.surface, border: `1px solid ${open === m.id ? C.gold : C.border}`, borderRadius: 10, marginBottom: 7, opacity: m.active ? 1 : 0.55 }}>
           <div onClick={() => edit(m)} style={{ padding: "9px 11px", cursor: "pointer" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -852,10 +970,30 @@ function TeamTab({ team, roles, onSave, onAway, onResetPin, onAdd }) {
                 <input type="text" inputMode="numeric" maxLength={4} placeholder="Temp PIN" value={tempPin} onChange={e => setTempPin(e.target.value.replace(/\D/g, ""))} style={{ ...input, flex: 1 }} />
                 <button disabled={busy || tempPin.length !== 4} onClick={() => run(async () => { await onResetPin(m.id, tempPin); alert(`PIN reset. Give ${m.name} the temporary PIN ${tempPin} privately.`); setTempPin(""); })} style={btnStyle(C.red)}>Reset</button>
               </div>
+              {m.id !== meId && (
+                <button disabled={busy} onClick={() => {
+                  if (!window.confirm(`Archive ${m.name}?\n\nThey are logged out, can't log in, lose notifications and are removed from future roster seats (those seats become empty).\n\nTheir duty history is kept. You can restore them later.`)) return;
+                  run(async () => { const r = await onArchive(m.id); setOpen(null); if (r && r.cleared_seats) alert(`${m.name} archived. ${r.cleared_seats} future roster seat(s) are now empty — refill them in Roster.`); });
+                }} style={{ ...btnStyle(C.red), width: "100%", marginTop: 14 }}>🗄 Archive {m.name}</button>
+              )}
             </div>
           )}
         </div>
       ))}
+
+      {team.some(m => m.archived) && (
+        <div style={{ marginTop: 10 }}>
+          <button onClick={() => setShowArchived(v => !v)} style={{ background: "transparent", border: "none", color: C.dim, cursor: "pointer", fontSize: 11, fontFamily: "Georgia, serif", padding: "4px 0" }}>
+            {showArchived ? "▾" : "▸"} Archived ({team.filter(m => m.archived).length})
+          </button>
+          {showArchived && team.filter(m => m.archived).map(m => (
+            <div key={m.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: C.surface, border: `1px solid ${C.border}`, borderRadius: 9, padding: "8px 11px", marginTop: 5, opacity: 0.7 }}>
+              <div style={{ fontSize: 12, color: C.muted }}>{m.name} <span style={{ fontSize: 9, color: C.dim }}>({m.id})</span></div>
+              <button disabled={busy} onClick={() => { if (window.confirm(`Restore ${m.name}? They can log in again but stay off the roster until you turn them back on.`)) run(() => onRestore(m.id)); }} style={btnStyle(C.green)}>↩ Restore</button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {!adding && <button onClick={() => setAdding(true)} style={{ ...btnStyle(C.green), width: "100%", marginTop: 6 }}>+ Add member</button>}
       {adding && (
@@ -1819,8 +1957,8 @@ function MainApp() {
   }
 
   // ── MAIN UI ──
-  const memberTabs = [{ key: "home", label: "Home", icon: "🏠" }, { key: "roster", label: "Roster", icon: "📅" }, { key: "chat", label: "Chat", icon: "💬" }, { key: "incidents", label: "Incident", icon: "⚠️" }, { key: "myprofile", label: "Profile", icon: "👤" }];
-  const adminTabs = [{ key: "home", label: "Home", icon: "🏠" }, { key: "roster", label: "Roster", icon: "📅" }, { key: "overview", label: "Overview", icon: "👁" }, { key: "chat", label: "Chat", icon: "💬" }, { key: "incidents", label: "Incidents", icon: "⚠️" }, { key: "report", label: "Report", icon: "📊" }, { key: "monthly", label: "Monthly", icon: "📈" }, { key: "notice", label: "Notice", icon: "📢" }, { key: "events", label: "Events", icon: "🗓" }, { key: "team", label: "Team", icon: "👥" }];
+  const memberTabs = [{ key: "home", label: "Home", icon: "🏠" }, { key: "roster", label: "Roster", icon: "📅" }, { key: "chat", label: "Chat", icon: "💬" }, { key: "incidents", label: "Incident", icon: "⚠️" }, { key: "attendance", label: "Count", icon: "🧮" }, { key: "myprofile", label: "Profile", icon: "👤" }];
+  const adminTabs = [{ key: "home", label: "Home", icon: "🏠" }, { key: "roster", label: "Roster", icon: "📅" }, { key: "overview", label: "Overview", icon: "👁" }, { key: "chat", label: "Chat", icon: "💬" }, { key: "incidents", label: "Incidents", icon: "⚠️" }, { key: "attendance", label: "Count", icon: "🧮" }, { key: "report", label: "Report", icon: "📊" }, { key: "monthly", label: "Monthly", icon: "📈" }, { key: "notice", label: "Notice", icon: "📢" }, { key: "events", label: "Events", icon: "🗓" }, { key: "team", label: "Team", icon: "👥" }];
   const tabs = isAdmin ? adminTabs : memberTabs;
 
   return (
@@ -1986,7 +2124,9 @@ function MainApp() {
 
         {/* ══ TEAM (admin) ══ */}
         {tab === "team" && isAdmin && (
-          <TeamTab team={teamData} roles={roster.roles}
+          <TeamTab team={teamData} roles={roster.roles} meId={loggedIn.id}
+            onArchive={async id => { const r = await api.admin("member_archive", { id }); await Promise.all([loadTeam(), refreshMembers()]); loadRoster().catch(() => {}); return r; }}
+            onRestore={async id => { await api.admin("member_restore", { id }); await Promise.all([loadTeam(), refreshMembers()]); }}
             onSave={async form => { await api.memberSave(form); await Promise.all([loadTeam(), refreshMembers()]); }}
             onAway={async (memberId, day, away) => { await api.unavailableSet(memberId, day, away); await loadTeam(); }}
             onResetPin={async (memberId, pin) => { await api.resetPin(memberId, pin); await loadTeam(); }}
@@ -2233,6 +2373,14 @@ function MainApp() {
                         {inc.status === "closed" ? "Closed" : "Open"}
                       </div>
                     )}
+                    {isAdmin && (
+                      <button onClick={async () => {
+                        if (!window.confirm(`Delete this incident report (${inc.type || "Incident"}, ${fT(inc.timestamp)})?\n\nThis cannot be undone.`)) return;
+                        if (IS_DEMO) { setDemoIncidents(prev => prev.filter(i => i.id !== inc.id)); return; }
+                        try { await api.admin("incident_delete", { id: inc.id }); setIncidents(prev => prev.filter(i => i.id !== inc.id)); }
+                        catch (_) { alert("Delete failed. Check connection."); }
+                      }} style={{ background: "transparent", border: "none", color: C.red, cursor: "pointer", fontSize: 11, padding: 0 }}>🗑</button>
+                    )}
                   </div>
                 </div>
                 <div style={{ fontSize: 10, color: "#8a6a4a", marginBottom: 2 }}>📍 {inc.location || "—"} · {inc.reporter}</div>
@@ -2241,6 +2389,8 @@ function MainApp() {
             ))}
           </div>
         )}
+
+        {tab === "attendance" && <AttendanceTab isAdmin={isAdmin} demo={IS_DEMO} />}
 
         {/* ══ DUTY REPORT ══ */}
         {tab === "report" && isAdmin && (
@@ -2313,6 +2463,7 @@ function MainApp() {
                   <div style={{ fontSize: 9, color: "#3a5a6a", marginTop: 2 }}>{fD(a.timestamp)} · {a.author}</div>
                 </div>
                 <button onClick={async () => {
+                  if (!window.confirm("Delete this notice?\n\nThis cannot be undone.")) return;
                   if (IS_DEMO) { setDemoAnnouncements(prev => prev.filter(x => x.id !== a.id)); }
                   else { try { await api.write("announcement_delete", { id: a.id }); setAnnouncements(prev => prev.filter(x => x.id !== a.id)); } catch (_) {} }
                 }} style={{ background: "#2a1a1a", border: "1px solid #4a2a2a", color: C.red, fontSize: 9, padding: "3px 7px", borderRadius: 6, cursor: "pointer", fontFamily: "Georgia, serif", flexShrink: 0 }}>Del</button>
@@ -2333,6 +2484,7 @@ function MainApp() {
                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 3 }}>
                   <div style={{ fontSize: 13, fontWeight: "bold", color: "#d0b0e8" }}>{e.title}</div>
                   <button onClick={async () => {
+                    if (!window.confirm(`Delete "${e.title}"?\n\nThis cannot be undone.`)) return;
                     if (IS_DEMO) { setDemoSpecialEvents(prev => prev.filter(x => x.id !== e.id)); }
                     else { try { await api.write("event_delete", { id: e.id }); setSpecialEvents(prev => prev.filter(x => x.id !== e.id)); } catch (_) {} }
                   }} style={{ background: "transparent", border: "none", color: C.red, cursor: "pointer", fontSize: 11 }}>✕</button>
@@ -2528,6 +2680,28 @@ function MainApp() {
                   </div>
                   <div style={{ fontSize: 10, color: stats.pct >= 80 ? C.green : stats.pct >= 50 ? C.amber : C.red, fontWeight: "bold" }}>{stats.pct >= 80 ? "Excellent 🌟" : stats.pct >= 60 ? "Good 👍" : stats.pct >= 40 ? "Fair" : "Needs improvement"}</div>
                 </div>
+                {isAdmin && (() => {
+                  const recs = allClockEvents.filter(c => c.member_id === m.id).slice(0, 10);
+                  return (
+                    <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 9, padding: "10px 12px", marginBottom: 10 }}>
+                      <div style={{ fontSize: 10, color: C.muted, marginBottom: 5 }}>Recent clock records{recs.length ? " (tap 🗑 to remove a wrong one)" : ""}</div>
+                      {recs.length === 0 && <div style={{ fontSize: 11, color: C.dim }}>None yet.</div>}
+                      {recs.map(c => (
+                        <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "#c0a870", padding: "3px 0" }}>
+                          <span>{c.action === "Clock In" ? "🟢" : "⚪"} {c.action} · {c.role_label || "—"} · {fD(c.timestamp)} {fT(c.timestamp)}</span>
+                          <button onClick={async () => {
+                            if (!window.confirm(`Delete ${m.name}'s "${c.action}" at ${fT(c.timestamp)} on ${fD(c.timestamp)}?\n\nThis changes their attendance record and cannot be undone.`)) return;
+                            if (IS_DEMO) { setDemoClockEvents(prev => prev.filter(x => x.id !== c.id)); return; }
+                            try {
+                              await api.admin("clock_delete", { id: c.id });
+                              setClockEvents(prev => { const next = prev.filter(x => x.id !== c.id); setClockedIn(computeClockedIn(next)); return next; });
+                            } catch (_) { alert("Delete failed. Check connection."); }
+                          }} style={{ background: "transparent", border: "none", color: C.red, cursor: "pointer", fontSize: 12 }}>🗑</button>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
                 {absenceNotes[m.id] && <div style={{ background: "#1a1a08", border: "1px solid #4a4a18", borderRadius: 9, padding: "9px 12px", marginBottom: 10 }}><div style={{ fontSize: 10, color: C.amber, fontWeight: "bold", marginBottom: 2 }}>Absence Note</div><div style={{ fontSize: 11, color: "#c0c060" }}>{absenceNotes[m.id].type} — {absenceNotes[m.id].note || "No reason given"}</div></div>}
                 <button onClick={() => setProfileModal(null)} style={{ width: "100%", background: C.surface, border: `1px solid ${C.border}`, color: C.muted, padding: 9, borderRadius: 8, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12 }}>Close</button>
               </>
