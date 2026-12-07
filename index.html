@@ -1066,10 +1066,12 @@ function MainApp() {
     };
     const onVisible = () => { if (document.visibilityState === "visible") { audioUnlocked.current = false; unlock(); } };
     document.addEventListener("touchstart", unlock, { passive: true });
+    document.addEventListener("touchend", unlock, { passive: true });
     document.addEventListener("click", unlock);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       document.removeEventListener("touchstart", unlock);
+      document.removeEventListener("touchend", unlock);
       document.removeEventListener("click", unlock);
       document.removeEventListener("visibilitychange", onVisible);
     };
@@ -1327,10 +1329,9 @@ function MainApp() {
     if (!recRef.current) setAudioSession("playback");
     let ctx = audioCtx.current;
     if (!ctx || ctx.state === "closed") ctx = audioCtx.current = new AC();
-    if (ctx.state !== "running") {
-      ctx.resume().catch(() => {});
-      if (ctx.state === "interrupted") { try { ctx.close(); } catch (_) {} ctx = audioCtx.current = new AC(); ctx.resume().catch(() => {}); }
-    }
+    // Never replace an "interrupted" context: iOS resumes it by itself when the interruption
+    // (e.g. our own push notification's sound) ends, but a new context made outside a tap stays locked.
+    if (ctx.state !== "running") ctx.resume().catch(() => {});
     return ctx;
   }
 
