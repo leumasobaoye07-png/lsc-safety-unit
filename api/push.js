@@ -25,6 +25,9 @@ try {
   console.error('VAPID setup failed:', e.message);
 }
 
+const EMERGENCY_WAVES = 3;
+const EMERGENCY_GAP_MS = 4000;
+
 async function rpc(fn, args) {
   const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
     method: 'POST',
@@ -54,25 +57,45 @@ module.exports = async function handler(req, res) {
   }
 
   const isEmergency = kind === 'emergency';
-  const payload = JSON.stringify({ title: job.title, body: job.body, type: kind, refId: Number(refId), timestamp: Date.now() });
   // urgency 'high' = APNs/FCM priority 10: delivered immediately even when the phone is idle.
   // 'normal' lets iOS/Android batch or delay it to save battery.
   const options = { TTL: isEmergency ? 86400 : 21600, urgency: 'high' };
+  const expired = new Set();
 
-  const expired = [];
-  const results = await Promise.allSettled(job.subscriptions.map(async s => {
-    try {
-      await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, options);
-      return true;
-    } catch (err) {
-      if (err.statusCode === 404 || err.statusCode === 410) expired.push(s.endpoint);
-      console.warn('push failed', err.statusCode, err.body || err.message);
-      return false;
+  async function sendWave(j, wave) {
+    const payload = JSON.stringify({ title: j.title, body: j.body, type: kind, refId: Number(refId), wave, timestamp: Date.now() });
+    const results = await Promise.allSettled(j.subscriptions.filter(s => !expired.has(s.endpoint)).map(async s => {
+      try {
+        await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, options);
+        return true;
+      } catch (err) {
+        if (err.statusCode === 404 || err.statusCode === 410) expired.add(s.endpoint);
+        console.warn('push failed', err.statusCode, err.body || err.message);
+        return false;
+      }
+    }));
+    const sent = results.filter(r => r.status === 'fulfilled' && r.value).length;
+    return { sent, total: results.length };
+  }
+
+  const first = await sendWave(job, 1);
+  let waves = 1;
+
+  // Emergency: phones ignore custom vibration when the app is closed (iOS never supports it;
+  // Android 8+ uses its channel settings). Re-sending makes each phone buzz/ring again, like an alarm.
+  // Each wave re-checks the alert, so cancelling it stops the remaining waves.
+  if (isEmergency) {
+    for (let wave = 2; wave <= EMERGENCY_WAVES; wave++) {
+      await new Promise(r => setTimeout(r, EMERGENCY_GAP_MS));
+      let again;
+      try { again = await rpc('lsc_push_job', { p_token: token, p_kind: kind, p_ref_id: Number(refId) }); }
+      catch (_) { break; } // cancelled, expired (>2 min) or session gone
+      await sendWave(again, wave);
+      waves = wave;
     }
-  }));
+  }
 
-  if (expired.length) await rpc('lsc_push_remove', { p_token: token, p_endpoints: expired }).catch(() => {});
+  if (expired.size) await rpc('lsc_push_remove', { p_token: token, p_endpoints: [...expired] }).catch(() => {});
 
-  const sent = results.filter(r => r.status === 'fulfilled' && r.value).length;
-  return res.status(200).json({ sent, failed: results.length - sent, expired: expired.length, total: results.length });
+  return res.status(200).json({ sent: first.sent, failed: first.total - first.sent, expired: expired.size, total: first.total, waves });
 };

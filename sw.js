@@ -1,7 +1,7 @@
-// LSC Safety Unit — Service Worker v8
+// LSC Safety Unit — Service Worker v9
 // Handles: caching + push notifications + notification clicks
 
-const CACHE_NAME = 'lsc-safety-v8';
+const CACHE_NAME = 'lsc-safety-v9';
 const CACHE_URLS = [
   '/',
   '/index.html',
@@ -81,6 +81,9 @@ self.addEventListener('push', event => {
   };
 
   if (isEmergency) {
+    // Server repeats emergencies (wave 1..3). Distinct tags so every wave alerts again
+    // (iOS may not re-alert a replaced notification).
+    options.tag = `emergency-alert-${payload.refId || ''}-${payload.wave || 1}`;
     event.waitUntil(self.registration.showNotification(payload.title || '🚨 EMERGENCY ALERT', options));
     return;
   }
