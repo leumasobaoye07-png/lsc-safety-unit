@@ -538,6 +538,7 @@ function RosterTab({ months, roles, isAdmin, me, clockedIn, team, onAssign, onGe
       if (t.unavailable.some(u => u.day === picker.iso)) issues.push("away that day");
       const other = Object.entries(su.seats).find(([rid, ids]) => rid !== picker.roleId && ids.includes(t.id));
       if (other) issues.push(`already on ${roleMeta(other[0]).label}`);
+      if (t.id !== picker.current && (su.seats[picker.roleId] || []).includes(t.id)) issues.push("already in this slot");
       if (role.needs_camera && !t.camera_ok) issues.push("not camera-trained");
       if (t.fixed_role && t.fixed_role !== role.id) issues.push(`fixed to ${roleMeta(t.fixed_role).label}`);
       const c = monthCount(t.id);
