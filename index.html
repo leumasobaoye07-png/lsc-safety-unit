@@ -230,6 +230,13 @@ async function compressImage(file) {
     return { blob, meta: { w, h } };
   } finally { URL.revokeObjectURL(url); }
 }
+
+// iOS Safari starts pages in "ambient" audio mode, so the ring/silent switch mutes Web Audio —
+// including the emergency alarm. "playback" makes app sounds play in silent mode (iOS 17+).
+// Recording needs "play-and-record"; switch back to "playback" afterwards. No-op elsewhere.
+function setAudioSession(type) {
+  try { if (navigator.audioSession && navigator.audioSession.type !== type) navigator.audioSession.type = type; } catch (_) {}
+}
 // iPhone records AAC/MP4; prefer MP4 everywhere it's supported so every phone can play it back.
 function pickAudioMime() {
   if (typeof MediaRecorder === "undefined") return null;
@@ -1317,6 +1324,7 @@ function MainApp() {
   function getAudioCtx() {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return null;
+    if (!recRef.current) setAudioSession("playback");
     let ctx = audioCtx.current;
     if (!ctx || ctx.state === "closed") ctx = audioCtx.current = new AC();
     if (ctx.state !== "running") {
@@ -1524,8 +1532,9 @@ function MainApp() {
     const mime = pickAudioMime();
     if (mime === null || !navigator.mediaDevices?.getUserMedia) { alert("Voice notes aren't supported on this phone/browser."); return; }
     let stream;
+    setAudioSession("play-and-record");
     try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-    catch (_) { alert("Microphone permission is needed for voice notes. Allow it in your phone settings."); return; }
+    catch (_) { setAudioSession("playback"); alert("Microphone permission is needed for voice notes. Allow it in your phone settings."); return; }
     const mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
     const rec = { mr, stream, chunks: [], cancelled: false, start: Date.now(), timer: null };
     recRef.current = rec;
@@ -1534,6 +1543,7 @@ function MainApp() {
       clearInterval(rec.timer);
       stream.getTracks().forEach(t => t.stop());
       recRef.current = null;
+      setAudioSession("playback");
       setRecording(null);
       const dur = Date.now() - rec.start;
       if (rec.cancelled || dur < 800 || !rec.chunks.length) return;
