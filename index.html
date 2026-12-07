@@ -111,6 +111,11 @@ const api = {
   resetPin: (memberId, pin) => rpc("lsc_reset_pin", { p_token: getToken(), p_member_id: memberId, p_temp_pin: pin }),
 };
 
+// Last member to sign in on this device, for the one-tap "Continue as" shortcut. Never the PIN.
+const LAST_MEMBER_KEY = "lsc_last_member";
+const lsGet = k => { try { return JSON.parse(localStorage.getItem(k)); } catch (_) { return null; } };
+const lsSet = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} };
+
 // ─── CRYPTO — DEMO MODE ONLY ──────────────────────────────────────────────────
 async function hashPin(pin) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(pin));
@@ -800,6 +805,7 @@ function MainApp() {
   const [specialModal, setSpecialModal] = useState(false);
   const [profileModal, setProfileModal] = useState(null);
   const [coverModal, setCoverModal] = useState(false);
+  const [lastMember, setLastMember] = useState(() => lsGet(LAST_MEMBER_KEY));
 
   // Forms
   const [incidentForm, setIncidentForm] = useState({ reporter: "", location: "", type: "", description: "" });
@@ -1045,6 +1051,8 @@ function MainApp() {
   async function handleLogin(res) {
     if (IS_DEMO) { setLoggedIn(res.member); setLoginStep("select"); setTab("home"); return; }
     saveSession(res.token, res.member);
+    const last = { id: res.member.id, name: res.member.name, role: res.member.role };
+    lsSet(LAST_MEMBER_KEY, last); setLastMember(last);
     setLoginStep("select"); setTab("home");
     try { await enterApp(); } catch (_) { setNetError("Signed in, but couldn't load data. Check your connection."); }
     subscribeToPush().then(sub => setNotifPermission(sub ? "granted" : ("Notification" in window ? Notification.permission : "unavailable")));
@@ -1345,6 +1353,12 @@ function MainApp() {
               <div style={{ fontSize: 20, fontWeight: "bold", color: "#f0e6c8" }}>LSC Abuja Safety Unit</div>
               <div style={{ fontSize: 11, color: C.muted, marginTop: 3 }}>Select your name to sign in</div>
             </div>
+            {!IS_DEMO && lastMember && members.some(m => m.id === lastMember.id) && (
+              <button onClick={() => { setSelectedMember(members.find(m => m.id === lastMember.id)); setLoginStep("pin"); }}
+                style={{ width: "100%", background: C.surface2, border: `1px solid ${C.gold}`, color: C.gold, borderRadius: 10, padding: "11px 14px", cursor: "pointer", fontSize: 13, fontFamily: "Georgia, serif", marginBottom: 14, display: "flex", justifyContent: "space-between" }}>
+                <span>Continue as <b>{lastMember.name}</b></span><span>PIN →</span>
+              </button>
+            )}
             <div style={{ display: "grid", gap: 6 }}>
               {(IS_DEMO ? TEAM_CONFIG.map(m => ({ ...m, pin_hash: "demo" })) : members).map(m => (
                 <button key={m.id} onClick={() => { setSelectedMember(m); setLoginStep("pin"); }}
