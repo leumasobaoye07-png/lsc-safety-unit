@@ -105,6 +105,12 @@ const api = {
   login: (memberId, pin) => rpc("lsc_login", { p_member_id: memberId, p_pin: pin }),
   logout: () => rpc("lsc_logout", { p_token: getToken() }).catch(() => {}),
   chatDelete: id => rpc("lsc_chat_delete", { p_token: getToken(), p_id: id }),
+  chatState: () => rpc("lsc_chat_state", { p_token: getToken() }),
+  sync2: (msgAfter, clockAfter) => rpc("lsc_sync2", { p_token: getToken(), p_msg_after: msgAfter, p_clock_after: clockAfter }),
+  chatSend: (text, replyTo, mentions) => rpc("lsc_chat_send", { p_token: getToken(), p_text: text, p_reply_to: replyTo || null, p_mentions: mentions || [] }),
+  chatEdit: (id, text, mentions) => rpc("lsc_chat_edit", { p_token: getToken(), p_id: id, p_text: text, p_mentions: mentions || [] }),
+  chatReact: (id, emoji) => rpc("lsc_chat_react", { p_token: getToken(), p_id: id, p_emoji: emoji }),
+  chatRead: lastId => rpc("lsc_chat_read", { p_token: getToken(), p_last_id: lastId }),
   chatClear: () => rpc("lsc_chat_clear", { p_token: getToken() }),
   changePin: pin => rpc("lsc_change_pin", { p_token: getToken(), p_new_pin: pin }),
   load: () => rpc("lsc_load", { p_token: getToken() }),
@@ -189,6 +195,27 @@ async function sendPush(kind, refId) {
 const IS_IOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const IS_STANDALONE = (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || navigator.standalone === true;
 const PUSH_SUPPORTED = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+
+const REACTIONS = ["👍", "❤️", "😂", "🙏", "😮", "😢"];
+const EDIT_WINDOW_MS = 15 * 60 * 1000;
+const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// ids of members whose "@Name" appears in the text (server re-checks)
+function findMentions(text, people) {
+  const t = text.toLowerCase();
+  return people.filter(p => p.name && t.includes("@" + p.name.toLowerCase())).map(p => p.id);
+}
+// Render text with @Name highlighted
+function renderMentions(text, people, meId) {
+  const names = people.map(p => p.name).filter(Boolean).sort((a, b) => b.length - a.length);
+  if (!names.length || !text.includes("@")) return text;
+  const re = new RegExp("(@(?:" + names.map(escRe).join("|") + "))", "gi");
+  return text.split(re).map((part, i) => {
+    if (i % 2 === 0) return part;
+    const p = people.find(x => ("@" + x.name).toLowerCase() === part.toLowerCase());
+    const me = p && p.id === meId;
+    return <span key={i} style={{ color: me ? "#ffd27a" : "#C8A96E", fontWeight: "bold" }}>{part}</span>;
+  });
+}
 
 // Chat-tab banner shown until this phone can receive pushes.
 function NotifBanner({ permission, onEnable }) {
@@ -860,6 +887,15 @@ function MainApp() {
   const openChatRef = useRef(typeof location !== "undefined" && location.hash === "#chat");
   const [pendingMsgs, setPendingMsgs] = useState([]);
   const [selectedMsgId, setSelectedMsgId] = useState(null);
+  const [reactions, setReactions] = useState({});      // message_id -> [{member_id, emoji}]
+  const [reads, setReads] = useState({});              // member_id -> last_read_id
+  const [replyTo, setReplyTo] = useState(null);
+  const [editingMsg, setEditingMsg] = useState(null);
+  const [highlightMsgId, setHighlightMsgId] = useState(null);
+  const chatVersionRef = useRef(null);
+  const lastReadSentRef = useRef(0);
+  const sync2OkRef = useRef(true);
+  const chatInputRef = useRef(null);
   const [chatNewBelow, setChatNewBelow] = useState(0);
   const [chatShowJump, setChatShowJump] = useState(false);
   const emergencyTimerRef = useRef(null);
@@ -908,6 +944,21 @@ function MainApp() {
   }, [messages, demoMessages, scrollChatToBottom]);
   useEffect(() => { if (tab === "chat") requestAnimationFrame(() => scrollChatToBottom(false)); }, [tab, scrollChatToBottom]);
   useEffect(() => { if (pendingMsgs.length) requestAnimationFrame(() => scrollChatToBottom(true)); }, [pendingMsgs.length, scrollChatToBottom]);
+
+  // Read receipts: report the newest message seen while the chat tab is on screen.
+  useEffect(() => {
+    if (IS_DEMO || !loggedIn || tab !== "chat") return;
+    const report = () => {
+      if (document.visibilityState !== "visible") return;
+      const last = messages[messages.length - 1];
+      if (!last || last.id <= lastReadSentRef.current) return;
+      lastReadSentRef.current = last.id;
+      api.chatRead(last.id).catch(() => { lastReadSentRef.current = 0; });
+    };
+    report();
+    document.addEventListener("visibilitychange", report);
+    return () => document.removeEventListener("visibilitychange", report);
+  }, [tab, messages, loggedIn]);
 
   // Notification tap → open the chat tab (SW message if app is open, #chat if it launched the app).
   useEffect(() => {
@@ -1008,6 +1059,7 @@ function MainApp() {
       saveSession(getToken(), d.me);
       if (d.me.must_change_pin) setChangePinModal("forced");
       startSync();
+      loadChatState();
       subscribeToPush({ askPermission: false }).then(sub => { if (sub) setNotifPermission("granted"); });
     } catch (e) {
       if (e.message === "invalid_session") { clearSession(); return; }
@@ -1065,16 +1117,38 @@ function MainApp() {
     if (syncBusyRef.current || !getToken()) return;
     syncBusyRef.current = true;
     try {
-      const d = await api.sync(lastMsgIdRef.current, lastClockIdRef.current);
+      let d;
+      if (sync2OkRef.current) {
+        try { d = await api.sync2(lastMsgIdRef.current, lastClockIdRef.current); }
+        catch (e) { if (/lsc_sync2|function|PGRST202/i.test(e.message)) sync2OkRef.current = false; else throw e; }
+      }
+      if (!d) d = await api.sync(lastMsgIdRef.current, lastClockIdRef.current);
       const me = loggedInRef.current?.id;
       if (lastMsgIdRef.current && d.messages.some(m => m.sender_id !== me)) playMsgBeep();
       mergeMessages(d.messages);
       mergeClockEvents(d.clock_events);
       handleEmergency(d.emergency);
+      if (d.reads) setReads(Object.fromEntries(d.reads.map(x => [x.member_id, x.last_read_id])));
+      if (d.chat_version !== undefined && d.chat_version !== chatVersionRef.current) loadChatState();
     } catch (_) {
     } finally {
       syncBusyRef.current = false;
     }
+  }
+
+  // Full chat snapshot: messages (with edits/deletes applied), reactions, reads.
+  async function loadChatState() {
+    try {
+      const d = await api.chatState();
+      chatVersionRef.current = d.version;
+      const rows = (d.messages || []).sort((a, b) => a.id - b.id);
+      lastMsgIdRef.current = Math.max(lastMsgIdRef.current, ...rows.map(x => x.id), 0);
+      setMessages(rows);
+      const rx = {};
+      (d.reactions || []).forEach(x => { (rx[x.message_id] = rx[x.message_id] || []).push(x); });
+      setReactions(rx);
+      setReads(Object.fromEntries((d.reads || []).map(x => [x.member_id, x.last_read_id])));
+    } catch (_) {}
   }
 
   function startSync() {
@@ -1282,6 +1356,51 @@ function MainApp() {
     }
   }
 
+  async function reactTo(msg, emoji) {
+    setSelectedMsgId(null);
+    const me = loggedIn.id;
+    // optimistic toggle
+    setReactions(prev => {
+      const list = (prev[msg.id] || []).filter(x => x.member_id !== me);
+      const had = (prev[msg.id] || []).find(x => x.member_id === me);
+      if (!had || had.emoji !== emoji) list.push({ message_id: msg.id, member_id: me, emoji });
+      return { ...prev, [msg.id]: list };
+    });
+    if (IS_DEMO) return;
+    try { await api.chatReact(msg.id, emoji); } catch (_) { loadChatState(); }
+  }
+
+  function startReply(msg) {
+    setSelectedMsgId(null); setEditingMsg(null); setReplyTo(msg);
+    setTimeout(() => chatInputRef.current?.focus(), 0);
+  }
+
+  function startEdit(msg) {
+    setSelectedMsgId(null); setReplyTo(null); setEditingMsg(msg); setMsgText(msg.text);
+    setTimeout(() => chatInputRef.current?.focus(), 0);
+  }
+
+  function cancelCompose() { setReplyTo(null); if (editingMsg) { setEditingMsg(null); setMsgText(""); } }
+
+  function jumpToMessage(id) {
+    const el = document.getElementById(`msg-${id}`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightMsgId(id);
+    setTimeout(() => setHighlightMsgId(h => (h === id ? null : h)), 1600);
+  }
+
+  function seenByFor(msg) {
+    return members.filter(p => p.id !== msg.sender_id && p.active !== false && (reads[p.id] || 0) >= msg.id);
+  }
+
+  function showInfo(msg) {
+    setSelectedMsgId(null);
+    const seen = seenByFor(msg).map(p => p.name);
+    const notYet = members.filter(p => p.id !== msg.sender_id && p.active !== false && !(reads[p.id] >= msg.id)).map(p => p.name);
+    alert(`Seen by (${seen.length}): ${seen.join(", ") || "nobody yet"}\n\nNot yet (${notYet.length}): ${notYet.join(", ") || "—"}`);
+  }
+
   async function clearChat() {
     const n = (IS_DEMO ? demoMessages : messages).length;
     if (!window.confirm(`Clear the whole team chat?\n\nThis permanently deletes ${n} message${n === 1 ? "" : "s"} for everyone. It cannot be undone.`)) return;
@@ -1303,12 +1422,27 @@ function MainApp() {
       setDemoMessages(prev => [...prev, { sender_id: loggedIn.id, sender_name: loggedIn.name, text, id: Date.now(), timestamp: new Date().toISOString() }]);
       return;
     }
+    const mentions = findMentions(text, members);
+    if (editingMsg && !retry) {
+      const target = editingMsg;
+      setEditingMsg(null);
+      try {
+        const r = await api.chatEdit(target.id, text, mentions);
+        setMessages(prev => prev.map(m => m.id === r.id ? r : m));
+      } catch (e) {
+        setMsgText(text);
+        alert(e.message === "too_late" ? "Messages can only be edited within 15 minutes." : "Could not edit. Check your connection.");
+      }
+      return;
+    }
+    const replyId = retry ? retry.replyTo : replyTo?.id;
+    if (!retry) setReplyTo(null);
     const tmpId = retry ? retry.tmpId : `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setPendingMsgs(prev => retry
       ? prev.map(p => p.tmpId === tmpId ? { ...p, status: "sending" } : p)
-      : [...prev, { tmpId, text, status: "sending" }]);
+      : [...prev, { tmpId, text, replyTo: replyId, status: "sending" }]);
     try {
-      const r = await api.write("message", { text });
+      const r = sync2OkRef.current ? await api.chatSend(text, replyId, mentions) : await api.write("message", { text });
       mergeMessages([r]);
       setPendingMsgs(prev => prev.filter(p => p.tmpId !== tmpId));
       sendPush("chat", r.id);
@@ -1739,7 +1873,7 @@ function MainApp() {
         {tab === "chat" && (
           <div style={{ display: "flex", flexDirection: "column", height: "calc(100vh - 210px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))" }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8, gap: 8 }}>
-              <div style={{ fontSize: 10, color: C.muted }}>🔒 Team-only · {IS_DEMO ? "Demo (not shared)" : "Live · synced across all phones"}{activeMessages.length > 0 && " · tap a message to delete"}</div>
+              <div style={{ fontSize: 10, color: C.muted }}>🔒 Team-only · {IS_DEMO ? "Demo (not shared)" : "Live · synced across all phones"}{activeMessages.length > 0 && " · tap a message to reply or react"}</div>
               {isAdmin && activeMessages.length > 0 && (
                 <button onClick={clearChat} style={{ background: "#2a1212", border: "1px solid #6a2a2a", color: C.red, fontSize: 10, padding: "4px 9px", borderRadius: 7, cursor: "pointer", fontFamily: "Georgia, serif", whiteSpace: "nowrap" }}>🗑 Clear chat</button>
               )}
@@ -1750,16 +1884,58 @@ function MainApp() {
               {activeMessages.map(msg => {
                 const isMe = msg.sender_id === loggedIn.id;
                 const canDelete = isMe || isAdmin;
+                const canEdit = isMe && !IS_DEMO && Date.now() - new Date(msg.timestamp).getTime() < EDIT_WINDOW_MS;
                 const selected = selectedMsgId === msg.id;
+                const mentionsMe = !isMe && (msg.mentions || []).includes(loggedIn.id);
+                const quoted = msg.reply_to ? activeMessages.find(m => m.id === msg.reply_to) : null;
+                const rx = reactions[msg.id] || [];
+                const rxGroups = REACTIONS.map(e => ({ e, n: rx.filter(x => x.emoji === e).length, mine: rx.some(x => x.emoji === e && x.member_id === loggedIn.id) })).filter(g => g.n > 0);
+                const others = members.filter(p => p.id !== msg.sender_id && p.active !== false);
+                const seen = isMe ? seenByFor(msg).length : 0;
+                const tick = !isMe ? null : seen === 0 ? "✓" : "✓✓";
+                const tickColor = isMe && others.length > 0 && seen >= others.length ? "#5ab0ff" : C.dim;
                 return (
-                  <div key={msg.id} style={{ display: "flex", flexDirection: "column", alignItems: isMe ? "flex-end" : "flex-start" }}>
+                  <div key={msg.id} id={`msg-${msg.id}`} style={{ display: "flex", flexDirection: "column", alignItems: isMe ? "flex-end" : "flex-start" }}>
                     {!isMe && <div style={{ fontSize: 9, color: C.muted, marginBottom: 2, marginLeft: 4 }}>{msg.sender_name}</div>}
-                    <div onClick={canDelete ? () => setSelectedMsgId(selected ? null : msg.id) : undefined} style={{ cursor: canDelete ? "pointer" : "default", outline: selected ? `1px solid ${C.gold}` : "none", background: isMe ? "linear-gradient(135deg,#1a1508,#2a2010)" : "linear-gradient(135deg,#111818,#0a1414)", border: `1px solid ${isMe ? "#3a2e1a" : "#1a3a3a"}`, borderRadius: isMe ? "12px 12px 3px 12px" : "12px 12px 12px 3px", padding: "8px 12px", maxWidth: "80%" }}>
-                      <div style={{ fontSize: 12, color: isMe ? "#e8d8a0" : "#a0d8d8", lineHeight: 1.5 }}>{msg.text}</div>
-                      <div style={{ fontSize: 9, color: C.dim, marginTop: 2, textAlign: "right" }}>{fT(msg.timestamp)}</div>
+                    <div onClick={() => setSelectedMsgId(selected ? null : msg.id)} style={{ cursor: "pointer", outline: selected || highlightMsgId === msg.id ? `1px solid ${C.gold}` : "none", boxShadow: highlightMsgId === msg.id ? `0 0 12px ${C.gold}88` : "none", transition: "box-shadow .3s", background: isMe ? "linear-gradient(135deg,#1a1508,#2a2010)" : "linear-gradient(135deg,#111818,#0a1414)", border: `1px solid ${isMe ? "#3a2e1a" : "#1a3a3a"}`, borderLeft: mentionsMe ? `3px solid ${C.gold}` : undefined, borderRadius: isMe ? "12px 12px 3px 12px" : "12px 12px 12px 3px", padding: "8px 12px", maxWidth: "80%" }}>
+                      {msg.reply_to && (
+                        <div onClick={e => { e.stopPropagation(); if (quoted) jumpToMessage(quoted.id); }} style={{ background: "#00000055", borderLeft: `3px solid ${C.gold}`, borderRadius: 6, padding: "4px 8px", marginBottom: 5, cursor: quoted ? "pointer" : "default" }}>
+                          {quoted ? (<>
+                            <div style={{ fontSize: 9, color: C.gold, fontWeight: "bold" }}>{quoted.sender_id === loggedIn.id ? "You" : quoted.sender_name}</div>
+                            <div style={{ fontSize: 10, color: C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 220 }}>{quoted.text}</div>
+                          </>) : <div style={{ fontSize: 10, color: C.dim, fontStyle: "italic" }}>Original message unavailable</div>}
+                        </div>
+                      )}
+                      <div style={{ fontSize: 12, color: isMe ? "#e8d8a0" : "#a0d8d8", lineHeight: 1.5, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{renderMentions(msg.text, members, loggedIn.id)}</div>
+                      <div style={{ fontSize: 9, color: C.dim, marginTop: 2, textAlign: "right" }}>
+                        {msg.edited_at ? "edited · " : ""}{fT(msg.timestamp)}{tick && <span style={{ color: tickColor, marginLeft: 4, fontWeight: "bold" }}>{tick}</span>}
+                      </div>
                     </div>
+                    {rxGroups.length > 0 && (
+                      <div style={{ display: "flex", gap: 4, marginTop: -4, flexWrap: "wrap", justifyContent: isMe ? "flex-end" : "flex-start", padding: "0 6px" }}>
+                        {rxGroups.map(g => (
+                          <button key={g.e} onClick={() => reactTo(msg, g.e)} style={{ background: g.mine ? "#2a2010" : "#141414", border: `1px solid ${g.mine ? C.gold : "#2a2a2a"}`, borderRadius: 10, padding: "1px 6px", fontSize: 11, color: C.text, cursor: "pointer" }}>{g.e}{g.n > 1 ? ` ${g.n}` : ""}</button>
+                        ))}
+                      </div>
+                    )}
                     {selected && (
-                      <button onClick={() => deleteMessage(msg)} style={{ marginTop: 4, background: "#2a1212", border: "1px solid #6a2a2a", color: C.red, fontSize: 10, padding: "4px 10px", borderRadius: 7, cursor: "pointer", fontFamily: "Georgia, serif" }}>🗑 Delete{!isMe ? ` ${msg.sender_name}'s message` : ""}</button>
+                      <div style={{ marginTop: 5, background: "#141210", border: `1px solid ${C.border}`, borderRadius: 10, padding: 6, display: "flex", flexDirection: "column", gap: 6, alignItems: isMe ? "flex-end" : "flex-start" }}>
+                        <div style={{ display: "flex", gap: 4 }}>
+                          {REACTIONS.map(e => (
+                            <button key={e} onClick={() => reactTo(msg, e)} style={{ background: rx.some(x => x.emoji === e && x.member_id === loggedIn.id) ? "#2a2010" : "transparent", border: "none", borderRadius: 8, fontSize: 18, padding: "2px 4px", cursor: "pointer" }}>{e}</button>
+                          ))}
+                        </div>
+                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                          {[
+                            { k: "reply", label: "↩️ Reply", on: () => startReply(msg), show: true },
+                            { k: "edit", label: "✏️ Edit", on: () => startEdit(msg), show: canEdit },
+                            { k: "info", label: "ℹ️ Seen by", on: () => showInfo(msg), show: isMe && !IS_DEMO },
+                            { k: "del", label: `🗑 Delete${!isMe ? ` ${msg.sender_name}'s` : ""}`, on: () => deleteMessage(msg), show: canDelete, danger: true },
+                          ].filter(a => a.show).map(a => (
+                            <button key={a.k} onClick={a.on} style={{ background: a.danger ? "#2a1212" : "#1a1710", border: `1px solid ${a.danger ? "#6a2a2a" : C.border}`, color: a.danger ? C.red : C.text, fontSize: 10, padding: "4px 9px", borderRadius: 7, cursor: "pointer", fontFamily: "Georgia, serif" }}>{a.label}</button>
+                          ))}
+                        </div>
+                      </div>
                     )}
                   </div>
                 );
@@ -1781,9 +1957,32 @@ function MainApp() {
               </button>
             )}
             </div>
+            {(replyTo || editingMsg) && (
+              <div style={{ display: "flex", alignItems: "center", gap: 8, background: "#141210", borderLeft: `3px solid ${C.gold}`, borderRadius: 6, padding: "5px 8px", marginTop: 6 }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 9, color: C.gold, fontWeight: "bold" }}>{editingMsg ? "✏️ Editing message" : `↩️ Replying to ${replyTo.sender_id === loggedIn.id ? "yourself" : replyTo.sender_name}`}</div>
+                  <div style={{ fontSize: 10, color: C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{(editingMsg || replyTo).text}</div>
+                </div>
+                <button onClick={cancelCompose} aria-label="Cancel" style={{ background: "transparent", border: "none", color: C.muted, fontSize: 16, cursor: "pointer" }}>×</button>
+              </div>
+            )}
+            {(() => {
+              const m = msgText.match(/(?:^|\s)@([^@\n]{0,20})$/);
+              if (!m) return null;
+              const q = m[1].toLowerCase();
+              const opts = members.filter(p => p.active !== false && p.id !== loggedIn.id && p.name.toLowerCase().startsWith(q)).slice(0, 5);
+              if (!opts.length || opts.some(p => p.name.toLowerCase() === q)) return null;
+              return (
+                <div style={{ background: "#141210", border: `1px solid ${C.border}`, borderRadius: 8, marginTop: 6, overflow: "hidden" }}>
+                  {opts.map(p => (
+                    <div key={p.id} onClick={() => { setMsgText(msgText.slice(0, msgText.length - m[1].length) + p.name + " "); chatInputRef.current?.focus(); }} style={{ padding: "7px 10px", fontSize: 12, color: C.text, cursor: "pointer", borderBottom: `1px solid ${C.border}` }}>@{p.name}</div>
+                  ))}
+                </div>
+              );
+            })()}
             <div style={{ display: "flex", gap: 7, paddingTop: 8, borderTop: `1px solid ${C.border}` }}>
-              <input value={msgText} onChange={e => setMsgText(e.target.value)} onKeyDown={e => { if (e.key === "Enter") sendMessage(); }} placeholder="Type a message..." style={{ flex: 1, background: "#0a0908", border: `1px solid ${C.border}`, borderRadius: 9, padding: "9px 11px", color: C.text, fontSize: 12, fontFamily: "Georgia, serif" }} />
-              <button onClick={() => sendMessage()} style={{ background: "#1e1608", border: `1px solid ${C.gold}`, color: C.gold, padding: "9px 14px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12, fontWeight: "bold" }}>Send</button>
+              <input ref={chatInputRef} value={msgText} onChange={e => setMsgText(e.target.value)} onKeyDown={e => { if (e.key === "Enter") sendMessage(); }} placeholder={editingMsg ? "Edit message..." : "Type a message... (@ to mention)"} style={{ flex: 1, background: "#0a0908", border: `1px solid ${C.border}`, borderRadius: 9, padding: "9px 11px", color: C.text, fontSize: 12, fontFamily: "Georgia, serif" }} />
+              <button onClick={() => sendMessage()} style={{ background: "#1e1608", border: `1px solid ${C.gold}`, color: C.gold, padding: "9px 14px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12, fontWeight: "bold" }}>{editingMsg ? "Save" : "Send"}</button>
             </div>
           </div>
         )}

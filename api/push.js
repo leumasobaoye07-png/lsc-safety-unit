@@ -62,9 +62,18 @@ module.exports = async function handler(req, res) {
   const options = { TTL: isEmergency ? 86400 : 21600, urgency: 'high' };
   const expired = new Set();
 
+  // Chat: WhatsApp-style personal titles for people mentioned or replied to.
+  function titleFor(j, memberId) {
+    if (kind !== 'chat' || !memberId || !j.sender) return j.title;
+    if ((j.mentions || []).includes(memberId)) return `💬 ${j.sender} mentioned you`;
+    if (j.reply_to_member && j.reply_to_member === memberId) return `↩️ ${j.sender} replied to you`;
+    return j.title;
+  }
+
   async function sendWave(j, wave) {
-    const payload = JSON.stringify({ title: j.title, body: j.body, type: kind, refId: Number(refId), wave, timestamp: Date.now() });
+    const ts = Date.now();
     const results = await Promise.allSettled(j.subscriptions.filter(s => !expired.has(s.endpoint)).map(async s => {
+      const payload = JSON.stringify({ title: titleFor(j, s.member_id), body: j.body, type: kind, refId: Number(refId), wave, timestamp: ts });
       try {
         await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, options);
         return true;
