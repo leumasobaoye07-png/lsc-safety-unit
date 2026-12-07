@@ -123,7 +123,7 @@ self.addEventListener('notificationclick', event => {
 
 // ── PUSH SUBSCRIPTION CHANGE ──
 // Handles when browser rotates push subscription keys
-const VAPID_PUBLIC_KEY = 'BDbu43RqzhNIiFE3McOiIE5eY2pBF0ZCp0N_Uc4RS6dy7UC5uGRzVr1IiBfaEJFXQGIKftNpwo1aSXqbHyG8iIY';
+const VAPID_PUBLIC_KEY = 'BJfXrCDnnTm1wkQMxrr5Ft988QOPfHLaYjY_oiYTcTm4aT8Gb2mGnoP2iZM86LOc7_kUiiRefSqUOf4Fdeqm4rk';
 
 function urlB64ToUint8Array(b64) {
   const pad = '='.repeat((4 - b64.length % 4) % 4);

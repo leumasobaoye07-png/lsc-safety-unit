@@ -6,7 +6,7 @@ const webpush = require('web-push');
 const crypto = require('crypto');
 
 // Must match VAPID_PUBLIC_KEY in index.html and sw.js (browsers subscribed with it).
-const VAPID_PUBLIC_KEY = 'BDbu43RqzhNIiFE3McOiIE5eY2pBF0ZCp0N_Uc4RS6dy7UC5uGRzVr1IiBfaEJFXQGIKftNpwo1aSXqbHyG8iIY';
+const VAPID_PUBLIC_KEY = 'BJfXrCDnnTm1wkQMxrr5Ft988QOPfHLaYjY_oiYTcTm4aT8Gb2mGnoP2iZM86LOc7_kUiiRefSqUOf4Fdeqm4rk';
 const VAPID_PRIVATE_KEY = (process.env.VAPID_PRIVATE_KEY || '').trim();
 // Same public values as index.html; all access is checked inside the lsc_* functions.
 const SUPABASE_URL = 'https://rpgskgleoltfaiadeyot.supabase.co';

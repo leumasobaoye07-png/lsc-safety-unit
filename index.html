@@ -111,7 +111,7 @@ async function hashPin(pin) {
 const DEMO_PIN_HASH = "9af15b336e6a9619928537df30b2e6a2376569fcf9d7e773eccede65606529a0";
 
 // ─── PUSH NOTIFICATIONS ───────────────────────────────────────────────────────
-const VAPID_PUBLIC_KEY = "BDbu43RqzhNIiFE3McOiIE5eY2pBF0ZCp0N_Uc4RS6dy7UC5uGRzVr1IiBfaEJFXQGIKftNpwo1aSXqbHyG8iIY";
+const VAPID_PUBLIC_KEY = "BJfXrCDnnTm1wkQMxrr5Ft988QOPfHLaYjY_oiYTcTm4aT8Gb2mGnoP2iZM86LOc7_kUiiRefSqUOf4Fdeqm4rk";
 
 function urlB64ToUint8Array(base64String) {
   const padding = '='.repeat((4 - base64String.length % 4) % 4);
@@ -129,9 +129,17 @@ async function subscribeToPush({ askPermission = true } = {}) {
       if (await Notification.requestPermission() !== 'granted') return null;
     }
     const reg = await navigator.serviceWorker.ready;
-    const sub = await reg.pushManager.getSubscription()
-      || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8Array(VAPID_PUBLIC_KEY) });
+    const key = urlB64ToUint8Array(VAPID_PUBLIC_KEY);
+    let sub = await reg.pushManager.getSubscription();
+    // Subscriptions made with the old (broken) key must be replaced.
+    const subKey = sub?.options?.applicationServerKey;
+    const stale = subKey
+      ? !new Uint8Array(subKey).every((b, i) => b === key[i])
+      : localStorage.getItem("lsc_vapid") !== VAPID_PUBLIC_KEY; // browsers that don't expose the key
+    if (sub && stale) { await sub.unsubscribe(); sub = null; }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
     await api.pushSave(sub.toJSON());
+    try { localStorage.setItem("lsc_vapid", VAPID_PUBLIC_KEY); } catch (_) {}
     return sub;
   } catch (e) {
     console.warn('Push subscribe failed:', e.message);
