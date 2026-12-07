@@ -13,7 +13,15 @@
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body { height: 100%; background: #0a0a0f; overflow: hidden; }
-    #root { height: 100%; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+    /* iOS PWA: viewport-fit=cover + black-translucent draws under the status bar.
+       Keep the scroll container out of the notch / home-indicator zones so taps reach the app. */
+    #root {
+      position: fixed;
+      top: env(safe-area-inset-top, 0px); bottom: 0;
+      left: env(safe-area-inset-left, 0px); right: env(safe-area-inset-right, 0px);
+      overflow-y: auto; -webkit-overflow-scrolling: touch;
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
     input, select, textarea, button { outline: none; -webkit-appearance: none; font-family: inherit; }
     ::-webkit-scrollbar { width: 0; height: 0; }
     #splash {
@@ -368,7 +376,7 @@ function PinPad({ member, onSuccess, onCancel }) {
   };
 
   return (
-    <div style={{ position: "fixed", inset: 0, background: "#000000cc", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 400, padding: 12 }} onClick={onCancel}>
+    <div style={{ position: "fixed", inset: 0, background: "#000000cc", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 400, padding: 12, paddingBottom: "calc(12px + env(safe-area-inset-bottom, 0px))" }} onClick={onCancel}>
       <div style={{ background: "linear-gradient(180deg,#1a1710,#0f0e0a)", border: `1px solid ${C.border}`, borderRadius: "16px 16px 12px 12px", padding: 22, width: "100%", maxWidth: 380 }} onClick={e => e.stopPropagation()}>
         <div style={{ textAlign: "center", marginBottom: 16 }}>
           <div style={{ fontSize: 9, color: C.muted, letterSpacing: 3, textTransform: "uppercase", marginBottom: 2 }}>Enter PIN</div>
@@ -397,7 +405,7 @@ function PinPad({ member, onSuccess, onCancel }) {
 // ─── MODAL ────────────────────────────────────────────────────────────────────
 function Modal({ onClose, children }) {
   return (
-    <div style={{ position: "fixed", inset: 0, background: "#000000bb", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 300, padding: 12 }} onClick={onClose}>
+    <div style={{ position: "fixed", inset: 0, background: "#000000bb", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 300, padding: 12, paddingBottom: "calc(12px + env(safe-area-inset-bottom, 0px))" }} onClick={onClose}>
       <div style={{ background: "linear-gradient(180deg,#1a1710,#0f0e0a)", border: `1px solid ${C.border}`, borderRadius: "15px 15px 11px 11px", padding: 20, width: "100%", maxWidth: 500, maxHeight: "88vh", overflowY: "auto" }} onClick={e => e.stopPropagation()}>
         {children}
       </div>
@@ -411,7 +419,7 @@ class ErrorBoundary extends React.Component {
   static getDerivedStateFromError(e) { return { hasError: true, error: e }; }
   render() {
     if (this.state.hasError) return (
-      <div style={{ minHeight: "100vh", background: C.bg, color: C.text, fontFamily: "Georgia, serif", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24, textAlign: "center" }}>
+      <div style={{ minHeight: "100%", background: C.bg, color: C.text, fontFamily: "Georgia, serif", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24, textAlign: "center" }}>
         <div style={{ fontSize: 40, marginBottom: 12 }}>⚠️</div>
         <div style={{ fontSize: 16, fontWeight: "bold", color: C.red, marginBottom: 8 }}>App encountered an error</div>
         <div style={{ fontSize: 12, color: C.muted, marginBottom: 20, maxWidth: 360 }}>{this.state.error?.message || "Unknown error"}</div>
@@ -425,7 +433,7 @@ class ErrorBoundary extends React.Component {
 // ─── LOADING SCREEN ───────────────────────────────────────────────────────────
 function LoadingScreen({ message }) {
   return (
-    <div style={{ minHeight: "100vh", background: `linear-gradient(160deg,${C.bg},#12100e)`, color: C.text, fontFamily: "Georgia, serif", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}>
+    <div style={{ minHeight: "100%", background: `linear-gradient(160deg,${C.bg},#12100e)`, color: C.text, fontFamily: "Georgia, serif", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}>
       <div style={{ fontSize: 40, marginBottom: 14 }}>🛡️</div>
       <div style={{ fontSize: 10, letterSpacing: 4, color: C.gold, textTransform: "uppercase", marginBottom: 4 }}>✝ The Living Shield</div>
       <div style={{ fontSize: 18, fontWeight: "bold", color: "#f0e6c8", marginBottom: 20 }}>LSC Abuja Safety Unit</div>
@@ -1319,7 +1327,7 @@ function MainApp() {
   // Setup needed
   if (!IS_DEMO && members.length === 0) {
     return (
-      <div style={{ minHeight: "100vh", background: `linear-gradient(160deg,${C.bg},#12100e)`, color: C.text, fontFamily: "Georgia, serif", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24 }}>
+      <div style={{ minHeight: "100%", background: `linear-gradient(160deg,${C.bg},#12100e)`, color: C.text, fontFamily: "Georgia, serif", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24 }}>
         <div style={{ fontSize: 40, marginBottom: 12 }}>🛡️</div>
         <div style={{ fontSize: 10, letterSpacing: 4, color: C.gold, textTransform: "uppercase", marginBottom: 3 }}>✝ The Living Shield</div>
         <div style={{ fontSize: 18, fontWeight: "bold", color: "#f0e6c8", marginBottom: 6 }}>LSC Abuja Safety Unit</div>
@@ -1330,7 +1338,7 @@ function MainApp() {
 
   if (netError && !IS_DEMO) {
     return (
-      <div style={{ minHeight: "100vh", background: C.bg, color: C.text, fontFamily: "Georgia, serif", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24, textAlign: "center" }}>
+      <div style={{ minHeight: "100%", background: C.bg, color: C.text, fontFamily: "Georgia, serif", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24, textAlign: "center" }}>
         <div style={{ fontSize: 36, marginBottom: 10 }}>📡</div>
         <div style={{ fontSize: 15, fontWeight: "bold", color: C.red, marginBottom: 8 }}>Connection Error</div>
         <div style={{ fontSize: 12, color: C.muted, marginBottom: 20, maxWidth: 340 }}>{netError}</div>
@@ -1343,7 +1351,7 @@ function MainApp() {
   // Login
   if (!loggedIn) {
     return (
-      <div style={{ minHeight: "100vh", background: `linear-gradient(160deg,${C.bg},#12100e,#0d0f0a)`, color: C.text, fontFamily: "Georgia, serif", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div style={{ minHeight: "100%", background: `linear-gradient(160deg,${C.bg},#12100e,#0d0f0a)`, color: C.text, fontFamily: "Georgia, serif", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 20 }}>
         {loginStep === "select" && (
           <div style={{ width: "100%", maxWidth: 400 }}>
             {IS_DEMO && <DemoBanner />}
@@ -1389,7 +1397,7 @@ function MainApp() {
   const tabs = isAdmin ? adminTabs : memberTabs;
 
   return (
-    <div style={{ fontFamily: "Georgia, serif", minHeight: "100vh", background: `linear-gradient(160deg,${C.bg},#12100e,#0d0f0a)`, color: C.text, display: "flex", flexDirection: "column" }}>
+    <div style={{ fontFamily: "Georgia, serif", minHeight: "100%", background: `linear-gradient(160deg,${C.bg},#12100e,#0d0f0a)`, color: C.text, display: "flex", flexDirection: "column" }}>
 
       {/* EMERGENCY OVERLAY */}
       {emergencyAlert && (
@@ -1610,7 +1618,7 @@ function MainApp() {
 
         {/* ══ TEAM CHAT ══ */}
         {tab === "chat" && (
-          <div style={{ display: "flex", flexDirection: "column", height: "calc(100vh - 210px)" }}>
+          <div style={{ display: "flex", flexDirection: "column", height: "calc(100vh - 210px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))" }}>
             <div style={{ fontSize: 10, color: C.muted, marginBottom: 8 }}>🔒 Team-only · {IS_DEMO ? "Demo (not shared)" : "Live · synced across all phones"}</div>
             <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8, paddingBottom: 8 }}>
               {activeMessages.map(msg => {
