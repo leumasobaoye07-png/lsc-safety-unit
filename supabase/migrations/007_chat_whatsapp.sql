@@ -1,4 +1,4 @@
--- 007: WhatsApp-style chat — replies, reactions, edit, @mentions, read receipts.
+-- 007: WhatsApp-style chat — replies, reactions, edit, @mentions, read receipts, photos, voice notes.
 -- Additive. Old clients keep using lsc_write('message') / lsc_sync / lsc_load unchanged.
 --
 -- Change feed: lsc_sync only returns NEW message ids, so edits/reactions/deletes need a signal.
@@ -10,6 +10,16 @@
 alter table public.messages add column if not exists reply_to  bigint references public.messages(id) on delete set null;
 alter table public.messages add column if not exists edited_at timestamptz;
 alter table public.messages add column if not exists mentions  text[] not null default '{}';
+-- Photos / voice notes: file lives in the private bucket lsc-chat-media; the row keeps its path.
+alter table public.messages add column if not exists media_path text;
+alter table public.messages add column if not exists media_type text check (media_type in ('image', 'audio'));
+alter table public.messages add column if not exists media_meta jsonb;
+
+-- Private bucket. Phones get short-lived signed URLs from the lsc-media edge function.
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('lsc-chat-media', 'lsc-chat-media', false, 6291456,
+        array['image/jpeg', 'audio/mp4', 'audio/aac', 'audio/webm', 'audio/ogg'])
+on conflict (id) do nothing;
 
 create table if not exists public.lsc_message_reactions (
   message_id bigint not null references public.messages(id) on delete cascade,
@@ -53,6 +63,14 @@ returns text[] language sql stable security definer set search_path = public as 
      and position(lower('@' || m.name) in lower(p_text)) > 0
 $$;
 
+-- Session check for the lsc-media edge function (returns only the caller's own public profile).
+create or replace function public.lsc_whoami(p_token uuid)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare m members := _lsc_member(p_token);
+begin
+  return _lsc_public_member(m);
+end $$;
+
 -- ───────── reads ─────────
 create or replace function public.lsc_chat_state(p_token uuid)
 returns jsonb language plpgsql security definer set search_path = public as $$
@@ -82,14 +100,22 @@ begin
 end $$;
 
 -- ───────── writes ─────────
-create or replace function public.lsc_chat_send(p_token uuid, p_text text, p_reply_to bigint default null, p_mentions text[] default '{}')
+create or replace function public.lsc_chat_send(p_token uuid, p_text text, p_reply_to bigint default null, p_mentions text[] default '{}',
+                                                 p_media_path text default null, p_media_type text default null, p_media_meta jsonb default null)
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare m members := _lsc_member(p_token); r jsonb; t text := trim(coalesce(p_text, ''));
 begin
-  if length(t) = 0 or length(t) > 2000 then raise exception 'bad_request'; end if;
+  if p_media_path is not null then
+    if p_media_path !~ '^chat/[0-9a-f-]{36}\.(jpg|m4a|webm|ogg)$' or p_media_type not in ('image', 'audio')
+       or (p_media_type = 'image') <> (p_media_path like '%.jpg') then raise exception 'bad_request'; end if;
+    if not exists (select 1 from storage.objects where bucket_id = 'lsc-chat-media' and name = p_media_path) then raise exception 'media_missing'; end if;
+  else
+    p_media_type := null; p_media_meta := null;
+  end if;
+  if (length(t) = 0 and p_media_path is null) or length(t) > 2000 then raise exception 'bad_request'; end if;
   if p_reply_to is not null and not exists (select 1 from messages where id = p_reply_to) then p_reply_to := null; end if;
-  insert into messages(sender_id, sender_name, text, reply_to, mentions)
-       values (m.id, m.name, t, p_reply_to, _lsc_clean_mentions(t, p_mentions))
+  insert into messages(sender_id, sender_name, text, reply_to, mentions, media_path, media_type, media_meta)
+       values (m.id, m.name, t, p_reply_to, _lsc_clean_mentions(t, p_mentions), p_media_path, p_media_type, p_media_meta)
     returning to_jsonb(messages.*) into r;
   return r;
 end $$;
@@ -98,9 +124,9 @@ create or replace function public.lsc_chat_edit(p_token uuid, p_id bigint, p_tex
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare m members := _lsc_member(p_token); r jsonb; t text := trim(coalesce(p_text, '')); msg messages;
 begin
-  if length(t) = 0 or length(t) > 2000 then raise exception 'bad_request'; end if;
   select * into msg from messages where id = p_id;
   if not found then raise exception 'not_found'; end if;
+  if (length(t) = 0 and msg.media_path is null) or length(t) > 2000 then raise exception 'bad_request'; end if;
   if msg.sender_id <> m.id then raise exception 'forbidden'; end if;
   if msg.timestamp < now() - interval '15 minutes' then raise exception 'too_late'; end if;
   update messages set text = t, edited_at = now(), mentions = _lsc_clean_mentions(t, p_mentions)
@@ -141,29 +167,31 @@ end $$;
 -- Deletes from 006 now also bump the version so other phones update within ~2s.
 create or replace function public.lsc_chat_delete(p_token uuid, p_id bigint)
 returns jsonb language plpgsql security definer set search_path = public as $$
-declare m members := _lsc_member(p_token); n int;
+declare m members := _lsc_member(p_token); n int; mp text;
 begin
   delete from messages
    where id = p_id
-     and (sender_id = m.id or m.role = 'admin');
+     and (sender_id = m.id or m.role = 'admin')
+  returning media_path into mp;
   get diagnostics n = row_count;
   if n = 0 then
     if exists (select 1 from messages where id = p_id) then raise exception 'forbidden'; end if;
     raise exception 'not_found';
   end if;
   perform _lsc_chat_bump();
-  return jsonb_build_object('deleted', p_id);
+  return jsonb_build_object('deleted', p_id, 'media_path', mp);
 end $$;
 
 create or replace function public.lsc_chat_clear(p_token uuid)
 returns jsonb language plpgsql security definer set search_path = public as $$
-declare m members := _lsc_member(p_token); n int;
+declare m members := _lsc_member(p_token); n int; paths jsonb;
 begin
   if m.role is distinct from 'admin' then raise exception 'forbidden'; end if;
+  select coalesce(jsonb_agg(media_path), '[]') into paths from messages where media_path is not null;
   delete from messages where true;
   get diagnostics n = row_count;
   perform _lsc_chat_bump();
-  return jsonb_build_object('cleared', n, 'by', m.name);
+  return jsonb_build_object('cleared', n, 'by', m.name, 'media_paths', paths);
 end $$;
 
 -- ───────── push: per-recipient context for mentions and replies ─────────
@@ -178,7 +206,9 @@ begin
     select '🚨 EMERGENCY — LSC Safety', message || ' — ' || raised_by into title, body
       from emergency_alerts where id = p_ref_id and active and timestamp > now() - interval '2 minutes';
   elsif p_kind = 'chat' then
-    select '💬 ' || x.sender_name, left(x.text, 140), x.sender_id, x.mentions, o.sender_id, x.sender_name
+    select '💬 ' || x.sender_name,
+           coalesce(nullif(left(x.text, 140), ''), case x.media_type when 'image' then '📷 Photo' when 'audio' then '🎤 Voice note' end),
+           x.sender_id, x.mentions, o.sender_id, x.sender_name
       into title, body, excl, ments, reply_member, sender
       from messages x left join messages o on o.id = x.reply_to
      where x.id = p_ref_id and x.sender_id = m.id and x.timestamp > now() - interval '2 minutes';
@@ -205,7 +235,7 @@ revoke all on function public._lsc_chat_bump(), public._lsc_clean_mentions(text,
 do $$ declare f text; begin
   foreach f in array array[
     'lsc_chat_state(uuid)', 'lsc_sync2(uuid, bigint, bigint)',
-    'lsc_chat_send(uuid, text, bigint, text[])', 'lsc_chat_edit(uuid, bigint, text, text[])',
+    'lsc_chat_send(uuid, text, bigint, text[], text, text, jsonb)', 'lsc_whoami(uuid)', 'lsc_chat_edit(uuid, bigint, text, text[])',
     'lsc_chat_react(uuid, bigint, text)', 'lsc_chat_read(uuid, bigint)',
     'lsc_chat_delete(uuid, bigint)', 'lsc_chat_clear(uuid)', 'lsc_push_job(uuid, text, bigint)'] loop
     execute format('revoke all on function public.%s from public', f);

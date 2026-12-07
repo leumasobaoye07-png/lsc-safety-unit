@@ -107,7 +107,8 @@ const api = {
   chatDelete: id => rpc("lsc_chat_delete", { p_token: getToken(), p_id: id }),
   chatState: () => rpc("lsc_chat_state", { p_token: getToken() }),
   sync2: (msgAfter, clockAfter) => rpc("lsc_sync2", { p_token: getToken(), p_msg_after: msgAfter, p_clock_after: clockAfter }),
-  chatSend: (text, replyTo, mentions) => rpc("lsc_chat_send", { p_token: getToken(), p_text: text, p_reply_to: replyTo || null, p_mentions: mentions || [] }),
+  chatSend: (text, replyTo, mentions, media) => rpc("lsc_chat_send", { p_token: getToken(), p_text: text, p_reply_to: replyTo || null, p_mentions: mentions || [],
+    p_media_path: media?.path || null, p_media_type: media?.type || null, p_media_meta: media?.meta || null }),
   chatEdit: (id, text, mentions) => rpc("lsc_chat_edit", { p_token: getToken(), p_id: id, p_text: text, p_mentions: mentions || [] }),
   chatReact: (id, emoji) => rpc("lsc_chat_react", { p_token: getToken(), p_id: id, p_emoji: emoji }),
   chatRead: lastId => rpc("lsc_chat_read", { p_token: getToken(), p_last_id: lastId }),
@@ -195,6 +196,49 @@ async function sendPush(kind, refId) {
 const IS_IOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const IS_STANDALONE = (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || navigator.standalone === true;
 const PUSH_SUPPORTED = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+
+// ─── CHAT MEDIA (photos, voice notes) — private bucket via the lsc-media edge function ───
+const MEDIA_FN = `${SUPABASE_URL}/functions/v1/lsc-media`;
+const VN_MAX_MS = 2 * 60 * 1000;
+async function mediaCall(body) {
+  const r = await fetch(MEDIA_FN, { method: "POST", headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY }, body: JSON.stringify({ token: getToken(), ...body }) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new ApiError(d.error || `HTTP ${r.status}`);
+  return d;
+}
+async function uploadMedia(blob, kind) {
+  const mime = (blob.type || "").split(";")[0];
+  const { path, signedUrl } = await mediaCall({ action: "upload", kind, mime });
+  const fd = new FormData();
+  fd.append("cacheControl", "31536000");
+  fd.append("", blob);
+  const r = await fetch(signedUrl, { method: "PUT", headers: { apikey: SUPABASE_ANON_KEY, "x-upsert": "false" }, body: fd });
+  if (!r.ok) throw new ApiError("upload_failed");
+  return path;
+}
+// Shrink photos before upload: long edge 1600px, JPEG ~0.8 (a 4MB phone photo becomes ~250KB).
+async function compressImage(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+    const scale = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.round(img.naturalWidth * scale), h = Math.round(img.naturalHeight * scale);
+    const c = document.createElement("canvas"); c.width = w; c.height = h;
+    c.getContext("2d").drawImage(img, 0, 0, w, h);
+    const blob = await new Promise(res => c.toBlob(res, "image/jpeg", 0.8));
+    if (!blob) throw new Error("compress_failed");
+    return { blob, meta: { w, h } };
+  } finally { URL.revokeObjectURL(url); }
+}
+// iPhone records AAC/MP4; prefer MP4 everywhere it's supported so every phone can play it back.
+function pickAudioMime() {
+  if (typeof MediaRecorder === "undefined") return null;
+  for (const t of ["audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"]) {
+    try { if (MediaRecorder.isTypeSupported(t)) return t; } catch (_) {}
+  }
+  return "";
+}
+const fmtDur = ms => { const s = Math.max(0, Math.round(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 
 const REACTIONS = ["👍", "❤️", "😂", "🙏", "😮", "😢"];
 const EDIT_WINDOW_MS = 15 * 60 * 1000;
@@ -896,6 +940,12 @@ function MainApp() {
   const lastReadSentRef = useRef(0);
   const sync2OkRef = useRef(true);
   const chatInputRef = useRef(null);
+  const [mediaUrls, setMediaUrls] = useState({});     // path -> { url, exp }
+  const [viewerUrl, setViewerUrl] = useState(null);
+  const [recording, setRecording] = useState(null);   // { start, elapsed }
+  const recRef = useRef(null);                        // { mr, stream, chunks, cancelled, timer }
+  const photoInputRef = useRef(null);
+  const signingRef = useRef(new Set());
   const [chatNewBelow, setChatNewBelow] = useState(0);
   const [chatShowJump, setChatShowJump] = useState(false);
   const emergencyTimerRef = useRef(null);
@@ -959,6 +1009,24 @@ function MainApp() {
     document.addEventListener("visibilitychange", report);
     return () => document.removeEventListener("visibilitychange", report);
   }, [tab, messages, loggedIn]);
+
+  // Signed view URLs for photos / voice notes (valid 1h; refreshed 5 min before expiry).
+  useEffect(() => {
+    if (IS_DEMO || !loggedIn) return;
+    const now = Date.now();
+    const need = messages.map(m => m.media_path).filter(p => p && !signingRef.current.has(p) && !(mediaUrls[p] && mediaUrls[p].exp - now > 5 * 60 * 1000));
+    if (!need.length) return;
+    const batch = [...new Set(need)].slice(0, 100);
+    batch.forEach(p => signingRef.current.add(p));
+    mediaCall({ action: "sign", paths: batch })
+      .then(d => setMediaUrls(prev => {
+        const next = { ...prev };
+        Object.entries(d.urls || {}).forEach(([p, url]) => { next[p] = { url, exp: Date.now() + 55 * 60 * 1000 }; });
+        return next;
+      }))
+      .catch(() => {})
+      .finally(() => batch.forEach(p => signingRef.current.delete(p)));
+  }, [messages, loggedIn, mediaUrls]);
 
   // Notification tap → open the chat tab (SW message if app is open, #chat if it launched the app).
   useEffect(() => {
@@ -1348,8 +1416,9 @@ function MainApp() {
     if (!window.confirm("Delete this message for everyone?")) return;
     if (IS_DEMO) { setDemoMessages(prev => prev.filter(m => m.id !== msg.id)); return; }
     try {
-      await api.chatDelete(msg.id);
+      const d = await api.chatDelete(msg.id);
       setMessages(prev => prev.filter(m => m.id !== msg.id));
+      if (d && d.media_path) mediaCall({ action: "cleanup", paths: [d.media_path] }).catch(() => {});
     } catch (e) {
       if (e.message === "not_found") setMessages(prev => prev.filter(m => m.id !== msg.id));
       else alert(e.message === "forbidden" ? "You can only delete your own messages." : "Could not delete. Check your connection.");
@@ -1401,13 +1470,84 @@ function MainApp() {
     alert(`Seen by (${seen.length}): ${seen.join(", ") || "nobody yet"}\n\nNot yet (${notYet.length}): ${notYet.join(", ") || "—"}`);
   }
 
+  // Upload then send. Shows a pending bubble meanwhile; failures stay with tap-to-retry.
+  async function sendMedia(blob, type, meta, caption = "") {
+    const replyId = replyTo?.id;
+    setReplyTo(null);
+    const tmpId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const text = caption.trim();
+    setPendingMsgs(prev => [...prev, { tmpId, text: type === "image" ? "📷 Photo" : `🎤 Voice note ${fmtDur(meta?.dur || 0)}`, media: { blob, type, meta, caption: text }, replyTo: replyId, status: "sending" }]);
+    await deliverMedia(tmpId, blob, type, meta, text, replyId);
+  }
+  async function deliverMedia(tmpId, blob, type, meta, caption, replyId) {
+    try {
+      const path = await uploadMedia(blob, type);
+      const r = await api.chatSend(caption, replyId, findMentions(caption, members), { path, type, meta });
+      mergeMessages([r]);
+      setPendingMsgs(prev => prev.filter(p => p.tmpId !== tmpId));
+      sendPush("chat", r.id);
+    } catch (e) {
+      setPendingMsgs(prev => prev.map(p => p.tmpId === tmpId ? { ...p, status: "failed" } : p));
+    }
+  }
+
+  async function onPhotoPicked(e) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    if (!file.type.startsWith("image/")) { alert("Please choose a photo."); return; }
+    try {
+      const { blob, meta } = await compressImage(file);
+      const caption = msgText; setMsgText("");
+      await sendMedia(blob, "image", meta, caption);
+    } catch (_) { alert("Could not read that photo. Try another one."); }
+  }
+
+  async function startRecording() {
+    if (recRef.current) return;
+    const mime = pickAudioMime();
+    if (mime === null || !navigator.mediaDevices?.getUserMedia) { alert("Voice notes aren't supported on this phone/browser."); return; }
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch (_) { alert("Microphone permission is needed for voice notes. Allow it in your phone settings."); return; }
+    const mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    const rec = { mr, stream, chunks: [], cancelled: false, start: Date.now(), timer: null };
+    recRef.current = rec;
+    mr.ondataavailable = ev => { if (ev.data && ev.data.size) rec.chunks.push(ev.data); };
+    mr.onstop = () => {
+      clearInterval(rec.timer);
+      stream.getTracks().forEach(t => t.stop());
+      recRef.current = null;
+      setRecording(null);
+      const dur = Date.now() - rec.start;
+      if (rec.cancelled || dur < 800 || !rec.chunks.length) return;
+      const type = (mr.mimeType || mime || "audio/webm").split(";")[0];
+      sendMedia(new Blob(rec.chunks, { type }), "audio", { dur, mime: type });
+    };
+    mr.start(250);
+    setRecording({ start: rec.start, elapsed: 0 });
+    rec.timer = setInterval(() => {
+      const el = Date.now() - rec.start;
+      setRecording({ start: rec.start, elapsed: el });
+      if (el >= VN_MAX_MS) stopRecording(false);
+    }, 250);
+  }
+  function stopRecording(cancel) {
+    const rec = recRef.current;
+    if (!rec) return;
+    rec.cancelled = !!cancel;
+    try { rec.mr.stop(); } catch (_) {}
+  }
+
   async function clearChat() {
     const n = (IS_DEMO ? demoMessages : messages).length;
     if (!window.confirm(`Clear the whole team chat?\n\nThis permanently deletes ${n} message${n === 1 ? "" : "s"} for everyone. It cannot be undone.`)) return;
     if (IS_DEMO) { setDemoMessages([]); return; }
     try {
-      await api.chatClear();
+      const d = await api.chatClear();
       setMessages([]); setSelectedMsgId(null);
+      const paths = (d && d.media_paths) || [];
+      for (let i = 0; i < paths.length; i += 100) mediaCall({ action: "cleanup", paths: paths.slice(i, i + 100) }).catch(() => {});
     } catch (e) {
       alert(e.message === "forbidden" ? "Only admins can clear the chat." : "Could not clear the chat. Check your connection.");
     }
@@ -1902,11 +2042,25 @@ function MainApp() {
                         <div onClick={e => { e.stopPropagation(); if (quoted) jumpToMessage(quoted.id); }} style={{ background: "#00000055", borderLeft: `3px solid ${C.gold}`, borderRadius: 6, padding: "4px 8px", marginBottom: 5, cursor: quoted ? "pointer" : "default" }}>
                           {quoted ? (<>
                             <div style={{ fontSize: 9, color: C.gold, fontWeight: "bold" }}>{quoted.sender_id === loggedIn.id ? "You" : quoted.sender_name}</div>
-                            <div style={{ fontSize: 10, color: C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 220 }}>{quoted.text}</div>
+                            <div style={{ fontSize: 10, color: C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 220 }}>{quoted.text || (quoted.media_type === "image" ? "📷 Photo" : quoted.media_type === "audio" ? "🎤 Voice note" : "")}</div>
                           </>) : <div style={{ fontSize: 10, color: C.dim, fontStyle: "italic" }}>Original message unavailable</div>}
                         </div>
                       )}
-                      <div style={{ fontSize: 12, color: isMe ? "#e8d8a0" : "#a0d8d8", lineHeight: 1.5, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{renderMentions(msg.text, members, loggedIn.id)}</div>
+                      {msg.media_type === "image" && (
+                        mediaUrls[msg.media_path]
+                          ? <img src={mediaUrls[msg.media_path].url} alt="Photo" loading="lazy" onClick={e => { e.stopPropagation(); setViewerUrl(mediaUrls[msg.media_path].url); }} style={{ display: "block", maxWidth: 220, width: "100%", aspectRatio: msg.media_meta?.w && msg.media_meta?.h ? `${msg.media_meta.w} / ${msg.media_meta.h}` : undefined, borderRadius: 8, marginBottom: msg.text ? 5 : 0, objectFit: "cover", background: "#000" }} />
+                          : <div style={{ width: 200, height: 140, borderRadius: 8, background: "#00000055", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, color: C.dim, marginBottom: msg.text ? 5 : 0 }}>📷 Loading photo…</div>
+                      )}
+                      {msg.media_type === "audio" && (
+                        <div onClick={e => e.stopPropagation()} style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: msg.text ? 5 : 0 }}>
+                          <span style={{ fontSize: 14 }}>🎤</span>
+                          {mediaUrls[msg.media_path]
+                            ? <audio controls preload="none" src={mediaUrls[msg.media_path].url} style={{ height: 32, width: 200, maxWidth: "100%" }} />
+                            : <span style={{ fontSize: 10, color: C.dim }}>Loading voice note…</span>}
+                          {msg.media_meta?.dur ? <span style={{ fontSize: 9, color: C.dim }}>{fmtDur(msg.media_meta.dur)}</span> : null}
+                        </div>
+                      )}
+                      {msg.text && <div style={{ fontSize: 12, color: isMe ? "#e8d8a0" : "#a0d8d8", lineHeight: 1.5, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{renderMentions(msg.text, members, loggedIn.id)}</div>}
                       <div style={{ fontSize: 9, color: C.dim, marginTop: 2, textAlign: "right" }}>
                         {msg.edited_at ? "edited · " : ""}{fT(msg.timestamp)}{tick && <span style={{ color: tickColor, marginLeft: 4, fontWeight: "bold" }}>{tick}</span>}
                       </div>
@@ -1942,7 +2096,7 @@ function MainApp() {
               })}
               {pendingMsgs.map(p => (
                 <div key={p.tmpId} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end" }}>
-                  <div onClick={() => p.status === "failed" && sendMessage(p)} style={{ background: "linear-gradient(135deg,#1a1508,#2a2010)", border: `1px solid ${p.status === "failed" ? C.red : "#3a2e1a"}`, borderRadius: "12px 12px 3px 12px", padding: "8px 12px", maxWidth: "80%", opacity: p.status === "sending" ? 0.6 : 1, cursor: p.status === "failed" ? "pointer" : "default" }}>
+                  <div onClick={() => { if (p.status !== "failed") return; if (p.media) { setPendingMsgs(prev => prev.map(x => x.tmpId === p.tmpId ? { ...x, status: "sending" } : x)); deliverMedia(p.tmpId, p.media.blob, p.media.type, p.media.meta, p.media.caption, p.replyTo); } else sendMessage(p); }} style={{ background: "linear-gradient(135deg,#1a1508,#2a2010)", border: `1px solid ${p.status === "failed" ? C.red : "#3a2e1a"}`, borderRadius: "12px 12px 3px 12px", padding: "8px 12px", maxWidth: "80%", opacity: p.status === "sending" ? 0.6 : 1, cursor: p.status === "failed" ? "pointer" : "default" }}>
                     <div style={{ fontSize: 12, color: "#e8d8a0", lineHeight: 1.5 }}>{p.text}</div>
                     <div style={{ fontSize: 9, color: p.status === "failed" ? C.red : C.dim, marginTop: 2, textAlign: "right" }}>{p.status === "failed" ? "⚠️ Not sent · tap to retry" : "Sending…"}</div>
                   </div>
@@ -1961,7 +2115,7 @@ function MainApp() {
               <div style={{ display: "flex", alignItems: "center", gap: 8, background: "#141210", borderLeft: `3px solid ${C.gold}`, borderRadius: 6, padding: "5px 8px", marginTop: 6 }}>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: 9, color: C.gold, fontWeight: "bold" }}>{editingMsg ? "✏️ Editing message" : `↩️ Replying to ${replyTo.sender_id === loggedIn.id ? "yourself" : replyTo.sender_name}`}</div>
-                  <div style={{ fontSize: 10, color: C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{(editingMsg || replyTo).text}</div>
+                  <div style={{ fontSize: 10, color: C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{(editingMsg || replyTo).text || ((editingMsg || replyTo).media_type === "image" ? "📷 Photo" : "🎤 Voice note")}</div>
                 </div>
                 <button onClick={cancelCompose} aria-label="Cancel" style={{ background: "transparent", border: "none", color: C.muted, fontSize: 16, cursor: "pointer" }}>×</button>
               </div>
@@ -1980,10 +2134,34 @@ function MainApp() {
                 </div>
               );
             })()}
+            {recording ? (
+              <div style={{ display: "flex", gap: 8, alignItems: "center", paddingTop: 8, borderTop: `1px solid ${C.border}` }}>
+                <button onClick={() => stopRecording(true)} aria-label="Cancel voice note" style={{ background: "#2a1212", border: "1px solid #6a2a2a", color: C.red, padding: "9px 12px", borderRadius: 9, cursor: "pointer", fontSize: 13 }}>✕</button>
+                <div style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, color: C.red, fontSize: 12 }}>
+                  <span style={{ width: 9, height: 9, borderRadius: 5, background: C.red, display: "inline-block", animation: "bounce 1.2s ease-in-out infinite" }} />
+                  Recording {fmtDur(recording.elapsed)} <span style={{ color: C.dim, fontSize: 10 }}>/ {fmtDur(VN_MAX_MS)}</span>
+                </div>
+                <button onClick={() => stopRecording(false)} style={{ background: "#1e1608", border: `1px solid ${C.gold}`, color: C.gold, padding: "9px 14px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12, fontWeight: "bold" }}>Send 🎤</button>
+              </div>
+            ) : (
             <div style={{ display: "flex", gap: 7, paddingTop: 8, borderTop: `1px solid ${C.border}` }}>
+              {!IS_DEMO && !editingMsg && (<>
+                <input ref={photoInputRef} type="file" accept="image/*" onChange={onPhotoPicked} style={{ display: "none" }} />
+                <button onClick={() => photoInputRef.current?.click()} aria-label="Send a photo" style={{ background: "#141210", border: `1px solid ${C.border}`, color: C.muted, padding: "9px 10px", borderRadius: 9, cursor: "pointer", fontSize: 14 }}>📷</button>
+              </>)}
               <input ref={chatInputRef} value={msgText} onChange={e => setMsgText(e.target.value)} onKeyDown={e => { if (e.key === "Enter") sendMessage(); }} placeholder={editingMsg ? "Edit message..." : "Type a message... (@ to mention)"} style={{ flex: 1, background: "#0a0908", border: `1px solid ${C.border}`, borderRadius: 9, padding: "9px 11px", color: C.text, fontSize: 12, fontFamily: "Georgia, serif" }} />
-              <button onClick={() => sendMessage()} style={{ background: "#1e1608", border: `1px solid ${C.gold}`, color: C.gold, padding: "9px 14px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12, fontWeight: "bold" }}>{editingMsg ? "Save" : "Send"}</button>
+              {!IS_DEMO && !editingMsg && !msgText.trim() ? (
+                <button onClick={startRecording} aria-label="Record a voice note" style={{ background: "#1e1608", border: `1px solid ${C.gold}`, color: C.gold, padding: "9px 14px", borderRadius: 9, cursor: "pointer", fontSize: 14 }}>🎤</button>
+              ) : <button onClick={() => sendMessage()} style={{ background: "#1e1608", border: `1px solid ${C.gold}`, color: C.gold, padding: "9px 14px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12, fontWeight: "bold" }}>{editingMsg ? "Save" : "Send"}</button>}
             </div>
+            )}
+          </div>
+        )}
+
+        {viewerUrl && (
+          <div onClick={() => setViewerUrl(null)} style={{ position: "fixed", inset: 0, background: "#000000f0", zIndex: 600, display: "flex", alignItems: "center", justifyContent: "center", padding: "env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px)" }}>
+            <img src={viewerUrl} alt="Photo" style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }} />
+            <button onClick={() => setViewerUrl(null)} aria-label="Close photo" style={{ position: "absolute", top: "calc(12px + env(safe-area-inset-top, 0px))", right: 12, background: "#00000088", border: "1px solid #555", color: "#fff", width: 36, height: 36, borderRadius: 18, fontSize: 18, cursor: "pointer" }}>×</button>
           </div>
         )}
 
