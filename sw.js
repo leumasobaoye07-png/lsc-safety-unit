@@ -1,7 +1,7 @@
-// LSC Safety Unit — Service Worker v7
+// LSC Safety Unit — Service Worker v8
 // Handles: caching + push notifications + notification clicks
 
-const CACHE_NAME = 'lsc-safety-v7';
+const CACHE_NAME = 'lsc-safety-v8';
 const CACHE_URLS = [
   '/',
   '/index.html',
@@ -95,19 +95,20 @@ self.addEventListener('push', event => {
     return;
   }
 
-  // Chat: skip if the app is open on screen (it beeps itself); otherwise group into one notification.
+  // Chat: one notification per message, WhatsApp-style — title is the sender, body is the text.
+  // Every push MUST show a notification: iOS revokes the subscription after a few silent pushes.
+  // If the app is already on screen (it beeps itself), show it silently and close it at once.
+  options.tag = payload.refId ? `chat-${payload.refId}` : `chat-${payload.timestamp || Date.now()}`;
+  options.data.type = 'chat';
   event.waitUntil((async () => {
     const wins = await clients.matchAll({ type: 'window', includeUncontrolled: true });
-    if (wins.some(w => w.visibilityState === 'visible')) return;
-    const existing = await self.registration.getNotifications({ tag: 'chat-group' });
-    let title = payload.title || '🛡️ LSC Safety Unit';
-    if (existing.length) {
-      const count = (existing[0].data?.count || 1) + 1;
-      title = '🛡️ LSC Safety Unit';
-      options.body = `${count} new messages from the team`;
-      options.data.count = count;
+    const onScreen = wins.some(w => w.visibilityState === 'visible');
+    if (onScreen) { options.silent = true; options.vibrate = []; options.renotify = false; }
+    await self.registration.showNotification(payload.title || '💬 LSC Safety Unit', options);
+    if (onScreen) {
+      const shown = await self.registration.getNotifications({ tag: options.tag });
+      shown.forEach(n => n.close());
     }
-    return self.registration.showNotification(title, options);
   })());
 });
 
@@ -117,16 +118,18 @@ self.addEventListener('notificationclick', event => {
 
   if (event.action === 'dismiss') return;
 
+  const isChat = event.notification.data?.type === 'chat';
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
-      // If app already open, focus it
+      // If app already open, focus it (and switch to chat for chat notifications)
       for (const client of clientList) {
         if (client.url.includes(self.location.origin) && 'focus' in client) {
+          if (isChat) client.postMessage({ type: 'open-chat' });
           return client.focus();
         }
       }
       // Otherwise open app
-      return clients.openWindow('/');
+      return clients.openWindow(isChat ? '/#chat' : '/');
     })
   );
 });

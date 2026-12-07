@@ -169,16 +169,40 @@ async function subscribeToPush({ askPermission = true } = {}) {
 }
 
 // Server builds the notification from the DB row (kind + id), so content can't be spoofed.
+// keepalive lets the request finish if the sender closes the app right after sending.
+// Retries once on network/5xx; 4xx (bad session, too old) won't improve on retry.
 async function sendPush(kind, refId) {
-  try {
-    await fetch('/api/push', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: getToken(), kind, refId }),
-    });
-  } catch (e) {
-    console.warn('sendPush failed:', e.message);
+  const body = JSON.stringify({ token: getToken(), kind, refId });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await fetch('/api/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true });
+      if (r.status < 500) return;
+    } catch (e) {
+      console.warn('sendPush failed:', e.message);
+    }
+    await new Promise(res => setTimeout(res, 1500));
   }
+}
+
+const IS_IOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const IS_STANDALONE = (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || navigator.standalone === true;
+const PUSH_SUPPORTED = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+
+// Chat-tab banner shown until this phone can receive pushes.
+function NotifBanner({ permission, onEnable }) {
+  if (permission === "granted") return null;
+  const needsHomeScreen = IS_IOS && !IS_STANDALONE;
+  const blocked = permission === "denied";
+  return (
+    <div style={{ background: "#1a1208", border: "1px solid #6a4a1a", borderRadius: 9, padding: "9px 11px", marginBottom: 8, display: "flex", alignItems: "center", gap: 10 }}>
+      <div style={{ flex: 1, fontSize: 11, color: "#e8c890", lineHeight: 1.45 }}>
+        🔕 {needsHomeScreen ? "You won't get chat or emergency alerts in Safari. Add this app to your Home Screen, open it from there, then enable."
+          : blocked ? "Notifications are blocked. Turn them on in phone Settings → Notifications."
+          : "Notifications are off — you'll miss chat and emergency alerts."}
+      </div>
+      {!blocked && <button onClick={onEnable} style={{ background: "#2a1e08", border: "1px solid #C8A96E", color: "#C8A96E", padding: "7px 10px", borderRadius: 7, fontSize: 11, fontFamily: "Georgia, serif", fontWeight: "bold", cursor: "pointer", whiteSpace: "nowrap" }}>{needsHomeScreen ? "How?" : "Enable"}</button>}
+    </div>
+  );
 }
 
 // ─── TEAM CONFIG — fallback list; replaced by live members from the server ──
@@ -828,6 +852,13 @@ function MainApp() {
   const audioCtx = useRef(null);
   const audioUnlocked = useRef(false);
   const msgEndRef = useRef(null);
+  const chatScrollRef = useRef(null);
+  const chatAtBottomRef = useRef(true);
+  const chatLastIdRef = useRef(null);
+  const openChatRef = useRef(typeof location !== "undefined" && location.hash === "#chat");
+  const [pendingMsgs, setPendingMsgs] = useState([]);
+  const [chatNewBelow, setChatNewBelow] = useState(0);
+  const [chatShowJump, setChatShowJump] = useState(false);
   const emergencyTimerRef = useRef(null);
   const msgPollRef = useRef(null);
   const lastMsgIdRef = useRef(0);
@@ -841,7 +872,54 @@ function MainApp() {
   const [demoCoverRequests, setDemoCoverRequests] = useState([]);
   const [demoSpecialEvents, setDemoSpecialEvents] = useState([]);
 
-  useEffect(() => { msgEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, demoMessages]);
+  // Chat scroll: follow new messages only when already at the bottom (or it's my own);
+  // otherwise count them on the jump button. Scrolls the chat box, not the page.
+  const scrollChatToBottom = useCallback((smooth = true) => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    chatAtBottomRef.current = true;
+    setChatNewBelow(0); setChatShowJump(false);
+  }, []);
+  const onChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    chatAtBottomRef.current = atBottom;
+    setChatShowJump(!atBottom);
+    if (atBottom) setChatNewBelow(0);
+  }, []);
+  useEffect(() => {
+    const list = IS_DEMO ? demoMessages : messages;
+    const last = list[list.length - 1];
+    const prevId = chatLastIdRef.current;
+    chatLastIdRef.current = last ? last.id : null;
+    if (!last || last.id === prevId) return;   // 30s full reload re-sets the same list: don't move
+    const mine = last.sender_id === loggedInRef.current?.id;
+    if (prevId === null || chatAtBottomRef.current || mine) {
+      requestAnimationFrame(() => scrollChatToBottom(prevId !== null));
+    } else {
+      const fresh = list.filter(m => m.id > prevId && m.sender_id !== loggedInRef.current?.id).length;
+      if (fresh) setChatNewBelow(n => n + fresh);
+    }
+  }, [messages, demoMessages, scrollChatToBottom]);
+  useEffect(() => { if (tab === "chat") requestAnimationFrame(() => scrollChatToBottom(false)); }, [tab, scrollChatToBottom]);
+  useEffect(() => { if (pendingMsgs.length) requestAnimationFrame(() => scrollChatToBottom(true)); }, [pendingMsgs.length, scrollChatToBottom]);
+
+  // Notification tap → open the chat tab (SW message if app is open, #chat if it launched the app).
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const onMsg = e => { if (e.data && e.data.type === "open-chat") setTab("chat"); };
+    navigator.serviceWorker.addEventListener("message", onMsg);
+    return () => navigator.serviceWorker.removeEventListener("message", onMsg);
+  }, []);
+  useEffect(() => {
+    if (loggedIn && openChatRef.current) {
+      openChatRef.current = false;
+      setTab("chat");
+      try { history.replaceState(null, "", location.pathname); } catch (_) {}
+    }
+  }, [loggedIn]);
 
   // Unlock iOS audio on first touch
   useEffect(() => {
@@ -1066,6 +1144,20 @@ function MainApp() {
     subscribeToPush().then(sub => setNotifPermission(sub ? "granted" : ("Notification" in window ? Notification.permission : "unavailable")));
   }
 
+  // Must run straight from a tap: iOS only shows the permission prompt for a user gesture.
+  async function enableNotifications() {
+    if (IS_IOS && !IS_STANDALONE) { alert("On iPhone, notifications only work from the Home Screen app.\n\nIn Safari tap Share → Add to Home Screen, then open LSC Safety from your Home Screen and tap Enable again."); return; }
+    if (!PUSH_SUPPORTED) { alert("This browser can't receive notifications. Use Chrome on Android, or the Home Screen app on iPhone."); return; }
+    try {
+      const sub = await subscribeToPush();
+      const perm = Notification.permission;
+      setNotifPermission(sub ? "granted" : perm);
+      if (sub) alert("Notifications enabled ✅");
+      else if (perm === "denied") alert("Notifications are blocked for this app. Turn them on in your phone Settings → Notifications → LSC Safety, then tap Enable again.");
+      else alert("Could not enable notifications. Check your connection and try again.");
+    } catch (e) { alert("Error: " + e.message); }
+  }
+
   async function logout() {
     await api.logout();
     stopSync(); stopAlarmLoop(); clearSession();
@@ -1173,21 +1265,26 @@ function MainApp() {
   }, [clockEvents, demoClockEvents]);
 
   // ── SEND MESSAGE ──
-  async function sendMessage() {
-    const text = msgText.trim();
+  // Shows the message at once as "Sending…"; on failure it stays with a Retry tap.
+  async function sendMessage(retry) {
+    const text = (retry ? retry.text : msgText).trim();
     if (!text) return;
-    setMsgText("");
+    if (!retry) setMsgText("");
     if (IS_DEMO) {
       setDemoMessages(prev => [...prev, { sender_id: loggedIn.id, sender_name: loggedIn.name, text, id: Date.now(), timestamp: new Date().toISOString() }]);
       return;
     }
+    const tmpId = retry ? retry.tmpId : `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setPendingMsgs(prev => retry
+      ? prev.map(p => p.tmpId === tmpId ? { ...p, status: "sending" } : p)
+      : [...prev, { tmpId, text, status: "sending" }]);
     try {
       const r = await api.write("message", { text });
       mergeMessages([r]);
+      setPendingMsgs(prev => prev.filter(p => p.tmpId !== tmpId));
       sendPush("chat", r.id);
     } catch (e) {
-      setMsgText(text);
-      alert("Message not sent. Check your connection.");
+      setPendingMsgs(prev => prev.map(p => p.tmpId === tmpId ? { ...p, status: "failed" } : p));
     }
   }
 
@@ -1533,14 +1630,7 @@ function MainApp() {
             ))}
 
             {!IS_DEMO && (
-              <button onClick={async () => {
-                try {
-                  const sub = await subscribeToPush();
-                  const perm = ("Notification" in window) ? Notification.permission : "unavailable";
-                  setNotifPermission(perm);
-                  alert(sub ? "Notifications enabled!" : "Could not enable — permission: " + perm);
-                } catch(e) { alert("Error: " + e.message); }
-              }} style={{ width: "100%", background: "linear-gradient(135deg,#0a1a0a,#1a2a0a)", border: "2px solid #4a8a4a", color: C.green, padding: "13px", borderRadius: 9, cursor: "pointer", fontSize: 13, fontFamily: "Georgia, serif", fontWeight: "bold", marginBottom: 8, display: "block", boxSizing: "border-box", zIndex: 10, position: "relative" }}>
+              <button onClick={enableNotifications} style={{ width: "100%", background: "linear-gradient(135deg,#0a1a0a,#1a2a0a)", border: "2px solid #4a8a4a", color: C.green, padding: "13px", borderRadius: 9, cursor: "pointer", fontSize: 13, fontFamily: "Georgia, serif", fontWeight: "bold", marginBottom: 8, display: "block", boxSizing: "border-box", zIndex: 10, position: "relative" }}>
                 🔔 {notifPermission === "granted" ? "✓ Notifications On — Tap to Refresh" : "Tap to Enable Notifications"}
               </button>
             )}
@@ -1620,7 +1710,9 @@ function MainApp() {
         {tab === "chat" && (
           <div style={{ display: "flex", flexDirection: "column", height: "calc(100vh - 210px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))" }}>
             <div style={{ fontSize: 10, color: C.muted, marginBottom: 8 }}>🔒 Team-only · {IS_DEMO ? "Demo (not shared)" : "Live · synced across all phones"}</div>
-            <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8, paddingBottom: 8 }}>
+            {!IS_DEMO && <NotifBanner permission={notifPermission} onEnable={enableNotifications} />}
+            <div style={{ flex: 1, position: "relative", minHeight: 0 }}>
+            <div ref={chatScrollRef} onScroll={onChatScroll} style={{ position: "absolute", inset: 0, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8, paddingBottom: 8 }}>
               {activeMessages.map(msg => {
                 const isMe = msg.sender_id === loggedIn.id;
                 return (
@@ -1633,11 +1725,26 @@ function MainApp() {
                   </div>
                 );
               })}
+              {pendingMsgs.map(p => (
+                <div key={p.tmpId} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end" }}>
+                  <div onClick={() => p.status === "failed" && sendMessage(p)} style={{ background: "linear-gradient(135deg,#1a1508,#2a2010)", border: `1px solid ${p.status === "failed" ? C.red : "#3a2e1a"}`, borderRadius: "12px 12px 3px 12px", padding: "8px 12px", maxWidth: "80%", opacity: p.status === "sending" ? 0.6 : 1, cursor: p.status === "failed" ? "pointer" : "default" }}>
+                    <div style={{ fontSize: 12, color: "#e8d8a0", lineHeight: 1.5 }}>{p.text}</div>
+                    <div style={{ fontSize: 9, color: p.status === "failed" ? C.red : C.dim, marginTop: 2, textAlign: "right" }}>{p.status === "failed" ? "⚠️ Not sent · tap to retry" : "Sending…"}</div>
+                  </div>
+                </div>
+              ))}
               <div ref={msgEndRef} />
+            </div>
+            {chatShowJump && (
+              <button onClick={() => scrollChatToBottom(true)} aria-label="Jump to latest message" style={{ position: "absolute", right: 8, bottom: 12, width: 40, height: 40, borderRadius: 20, background: "#1e1608", border: `1px solid ${C.gold}`, color: C.gold, fontSize: 18, cursor: "pointer", boxShadow: "0 2px 10px #000a", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                ↓
+                {chatNewBelow > 0 && <span style={{ position: "absolute", top: -6, right: -4, minWidth: 18, height: 18, padding: "0 4px", borderRadius: 9, background: C.gold, color: "#0a0a0f", fontSize: 10, fontWeight: "bold", lineHeight: "18px", textAlign: "center", boxSizing: "border-box" }}>{chatNewBelow > 99 ? "99+" : chatNewBelow}</span>}
+              </button>
+            )}
             </div>
             <div style={{ display: "flex", gap: 7, paddingTop: 8, borderTop: `1px solid ${C.border}` }}>
               <input value={msgText} onChange={e => setMsgText(e.target.value)} onKeyDown={e => { if (e.key === "Enter") sendMessage(); }} placeholder="Type a message..." style={{ flex: 1, background: "#0a0908", border: `1px solid ${C.border}`, borderRadius: 9, padding: "9px 11px", color: C.text, fontSize: 12, fontFamily: "Georgia, serif" }} />
-              <button onClick={sendMessage} style={{ background: "#1e1608", border: `1px solid ${C.gold}`, color: C.gold, padding: "9px 14px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12, fontWeight: "bold" }}>Send</button>
+              <button onClick={() => sendMessage()} style={{ background: "#1e1608", border: `1px solid ${C.gold}`, color: C.gold, padding: "9px 14px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12, fontWeight: "bold" }}>Send</button>
             </div>
           </div>
         )}

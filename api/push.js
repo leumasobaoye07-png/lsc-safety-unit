@@ -54,8 +54,10 @@ module.exports = async function handler(req, res) {
   }
 
   const isEmergency = kind === 'emergency';
-  const payload = JSON.stringify({ title: job.title, body: job.body, type: kind, timestamp: Date.now() });
-  const options = { TTL: isEmergency ? 86400 : 3600, urgency: isEmergency ? 'high' : 'normal' };
+  const payload = JSON.stringify({ title: job.title, body: job.body, type: kind, refId: Number(refId), timestamp: Date.now() });
+  // urgency 'high' = APNs/FCM priority 10: delivered immediately even when the phone is idle.
+  // 'normal' lets iOS/Android batch or delay it to save battery.
+  const options = { TTL: isEmergency ? 86400 : 21600, urgency: 'high' };
 
   const expired = [];
   const results = await Promise.allSettled(job.subscriptions.map(async s => {
