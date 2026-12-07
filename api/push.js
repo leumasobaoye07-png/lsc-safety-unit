@@ -1,118 +1,60 @@
-// api/push.js
-// Vercel serverless function — sends Web Push notifications
+// api/push.js — sends Web Push for a chat message or emergency alert.
+// Caller sends { token, kind, refId }. The DB checks the session and builds the
+// notification text from the stored row, so pushes can't be forged or spammed.
 
 const webpush = require('web-push');
 
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
-const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY;
-const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY;
+const { SUPABASE_URL, SUPABASE_ANON_KEY, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY } = process.env;
+const rawSubject = (process.env.VAPID_SUBJECT || '').trim();
+const VAPID_SUBJECT = /^(mailto:|https:)/.test(rawSubject) ? rawSubject : 'mailto:admin@lscsafety.app';
 
-webpush.setVapidDetails(
-  'mailto:admin@lscsafety.app',
-  VAPID_PUBLIC_KEY,
-  VAPID_PRIVATE_KEY
-);
+webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 
-async function getAllSubscriptions() {
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/push_subscriptions?select=*`, {
-    headers: {
-      'apikey': SUPABASE_ANON_KEY,
-      'Authorization': `Bearer ${SUPABASE_ANON_KEY}`
-    }
+async function rpc(fn, args) {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` },
+    body: JSON.stringify(args),
   });
-  return res.json();
-}
-
-async function removeExpiredSubscription(endpoint) {
-  await fetch(`${SUPABASE_URL}/rest/v1/push_subscriptions?endpoint=eq.${encodeURIComponent(endpoint)}`, {
-    method: 'DELETE',
-    headers: {
-      'apikey': SUPABASE_ANON_KEY,
-      'Authorization': `Bearer ${SUPABASE_ANON_KEY}`
-    }
-  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) { const e = new Error(data?.message || `rpc ${fn} ${r.status}`); e.status = r.status; throw e; }
+  return data;
 }
 
 module.exports = async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
-  if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-  // Support both formats:
-  // Format A (from sendPushToAll): { subscriptions, payload: {title, body, type, tag, url} }
-  // Format B (from sendPushNotification): { title, body, type, data, subscriptions }
-  const clientSubs = req.body.subscriptions;
-  let title, body, type, data;
-  
-  if (req.body.payload && typeof req.body.payload === 'object') {
-    // Format A
-    ({ title, body, type, tag: data } = req.body.payload);
-    title = req.body.payload.title;
-    body = req.body.payload.body;
-    type = req.body.payload.type;
-  } else {
-    // Format B
-    ({ title, body, type, data } = req.body);
+  const { token, kind, refId } = req.body || {};
+  if (!token || !['chat', 'emergency'].includes(kind) || !Number.isFinite(Number(refId))) {
+    return res.status(400).json({ error: 'bad_request' });
   }
 
-  if (!title || !body) {
-    return res.status(400).json({ error: 'title and body required', received: JSON.stringify(req.body).slice(0, 200) });
+  let job;
+  try {
+    job = await rpc('lsc_push_job', { p_token: token, p_kind: kind, p_ref_id: Number(refId) });
+  } catch (e) {
+    const code = e.message === 'invalid_session' ? 401 : e.message === 'not_found' ? 404 : 502;
+    return res.status(code).json({ error: e.message });
   }
 
-  const isEmergency = type === 'emergency';
+  const isEmergency = kind === 'emergency';
+  const payload = JSON.stringify({ title: job.title, body: job.body, type: kind, timestamp: Date.now() });
+  const options = { TTL: isEmergency ? 86400 : 3600, urgency: isEmergency ? 'high' : 'normal' };
 
-  const payload = JSON.stringify({
-    title,
-    body,
-    type: type || 'general',
-    data: data || {},
-    timestamp: Date.now()
-  });
+  const expired = [];
+  const results = await Promise.allSettled(job.subscriptions.map(async s => {
+    try {
+      await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, options);
+      return true;
+    } catch (err) {
+      if (err.statusCode === 404 || err.statusCode === 410) expired.push(s.endpoint);
+      console.warn('push failed', err.statusCode, err.body || err.message);
+      return false;
+    }
+  }));
 
-  // Use subscriptions passed from client if provided, else fetch all from DB
-  let subscriptions = clientSubs;
-  if (!subscriptions || !subscriptions.length) {
-    subscriptions = await getAllSubscriptions();
-  }
+  if (expired.length) await rpc('lsc_push_remove', { p_token: token, p_endpoints: expired }).catch(() => {});
 
-  if (!subscriptions || subscriptions.length === 0) {
-    return res.status(200).json({ sent: 0, message: 'No subscribers' });
-  }
-
-  const results = await Promise.allSettled(
-    subscriptions.map(async (sub) => {
-      const pushSubscription = {
-        endpoint: sub.endpoint,
-        keys: {
-          p256dh: sub.p256dh || sub.keys?.p256dh,
-          auth: sub.auth || sub.keys?.auth
-        }
-      };
-
-      const options = {
-        TTL: isEmergency ? 86400 : 3600,
-        urgency: isEmergency ? 'high' : 'normal',
-        topic: isEmergency ? 'emergency' : 'chat'
-      };
-
-      try {
-        await webpush.sendNotification(pushSubscription, payload, options);
-        return { success: true };
-      } catch (err) {
-        if (err.statusCode === 410 || err.statusCode === 404) {
-          await removeExpiredSubscription(sub.endpoint);
-        }
-        return { success: false, error: err.message };
-      }
-    })
-  );
-
-  const sent = results.filter(r => r.status === 'fulfilled' && r.value?.success).length;
-  const failed = results.length - sent;
-
-  return res.status(200).json({ sent, failed, total: results.length });
+  const sent = results.filter(r => r.status === 'fulfilled' && r.value).length;
+  return res.status(200).json({ sent, failed: results.length - sent, expired: expired.length, total: results.length });
 };

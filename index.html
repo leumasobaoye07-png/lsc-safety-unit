@@ -57,89 +57,57 @@
   <script type="text/babel">
 const { useState, useEffect, useCallback, useRef } = React;
 
-// ─── !! REPLACE THESE WITH YOUR SUPABASE CREDENTIALS !! ──────────────────────
+// ─── SUPABASE (public values — all access is checked server-side by RPC) ─────
 const SUPABASE_URL = "https://rpgskgleoltfaiadeyot.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_ka3e0ngwN0PeLMeRYqgD6w_1FrDeiVW";
-// ─────────────────────────────────────────────────────────────────────────────
 
-// ─── SUPABASE CLIENT (no npm needed — uses fetch directly) ───────────────────
-const sb = {
-  url: SUPABASE_URL,
-  key: SUPABASE_ANON_KEY,
-  headers: () => ({ "Content-Type": "application/json", "apikey": SUPABASE_ANON_KEY, "Authorization": `Bearer ${SUPABASE_ANON_KEY}` }),
+// ─── SESSION (token persists so phones stay signed in and keep receiving alarms)
+const SESSION_KEY = "lsc_session_v2";
+try { sessionStorage.removeItem("lsc_session_v1"); } catch (_) {}
+function saveSession(token, member) {
+  try { localStorage.setItem(SESSION_KEY, JSON.stringify({ token, member })); } catch (_) {}
+}
+function loadSession() {
+  try { const s = localStorage.getItem(SESSION_KEY); return s ? JSON.parse(s) : null; } catch (_) { return null; }
+}
+function clearSession() {
+  try { localStorage.removeItem(SESSION_KEY); } catch (_) {}
+}
+const getToken = () => loadSession()?.token || null;
 
-  async from(table) {
-    return {
-      select: async (cols = "*", opts = {}) => {
-        let url = `${SUPABASE_URL}/rest/v1/${table}?select=${cols}`;
-        if (opts.order) url += `&order=${opts.order}`;
-        if (opts.limit) url += `&limit=${opts.limit}`;
-        if (opts.filter) url += `&${opts.filter}`;
-        const r = await fetch(url, { headers: sb.headers() });
-        const data = await r.json();
-        return { data, error: r.ok ? null : data };
-      },
-      insert: async (rows) => {
-        const r = await fetch(`${SUPABASE_URL}/rest/v1/${table}`, {
-          method: "POST", headers: { ...sb.headers(), "Prefer": "return=representation" },
-          body: JSON.stringify(Array.isArray(rows) ? rows : [rows])
-        });
-        const data = await r.json();
-        return { data, error: r.ok ? null : data };
-      },
-      update: async (row, filter) => {
-        const r = await fetch(`${SUPABASE_URL}/rest/v1/${table}?${filter}`, {
-          method: "PATCH", headers: { ...sb.headers(), "Prefer": "return=representation" },
-          body: JSON.stringify(row)
-        });
-        const data = await r.json();
-        return { data, error: r.ok ? null : data };
-      },
-      delete: async (filter) => {
-        const r = await fetch(`${SUPABASE_URL}/rest/v1/${table}?${filter}`, {
-          method: "DELETE", headers: sb.headers()
-        });
-        return { error: r.ok ? null : await r.json() };
-      }
-    };
-  },
-
-  // Realtime via Supabase WebSocket
-  channel(name) {
-    let ws = null; const handlers = {};
-    return {
-      on(event, schema, table, cb) { handlers[`${schema}:${table}`] = cb; return this; },
-      subscribe() {
-        try {
-          const wsUrl = SUPABASE_URL.replace("https://", "wss://").replace("http://", "ws://") + "/realtime/v1/websocket?apikey=" + SUPABASE_ANON_KEY + "&vsn=1.0.0";
-          ws = new WebSocket(wsUrl);
-          ws.onopen = () => {
-            ws.send(JSON.stringify({ topic: `realtime:${name}`, event: "phx_join", payload: { config: { broadcast: { self: true }, presence: { key: "" } } }, ref: "1" }));
-          };
-          ws.onmessage = (e) => {
-            try {
-              const msg = JSON.parse(e.data);
-              if (msg.event === "INSERT" || msg.event === "UPDATE" || msg.event === "DELETE") {
-                const key = `public:${msg.payload?.table || name}`;
-                if (handlers[key]) handlers[key]({ eventType: msg.event, new: msg.payload?.record, old: msg.payload?.old_record });
-              }
-            } catch (_) {}
-          };
-        } catch (_) {}
-        return this;
-      },
-      unsubscribe() { try { if (ws) ws.close(); } catch (_) {} }
-    };
+// ─── RPC CLIENT ───────────────────────────────────────────────────────────────
+class ApiError extends Error {}
+async function rpc(fn, args = {}) {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` },
+    body: JSON.stringify(args),
+  });
+  const text = await r.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!r.ok) {
+    const msg = data?.message || `HTTP ${r.status}`;
+    if (msg === "invalid_session") window.dispatchEvent(new Event("lsc:session-expired"));
+    throw new ApiError(msg);
   }
+  return data;
+}
+const api = {
+  members: () => rpc("lsc_members"),
+  login: (memberId, pin) => rpc("lsc_login", { p_member_id: memberId, p_pin: pin }),
+  logout: () => rpc("lsc_logout", { p_token: getToken() }).catch(() => {}),
+  changePin: pin => rpc("lsc_change_pin", { p_token: getToken(), p_new_pin: pin }),
+  load: () => rpc("lsc_load", { p_token: getToken() }),
+  sync: (msgAfter, clockAfter) => rpc("lsc_sync", { p_token: getToken(), p_msg_after: msgAfter, p_clock_after: clockAfter }),
+  write: (action, payload = {}) => rpc("lsc_write", { p_token: getToken(), p_action: action, p: payload }),
+  pushSave: s => rpc("lsc_push_save", { p_token: getToken(), p_endpoint: s.endpoint, p_p256dh: s.keys?.p256dh, p_auth: s.keys?.auth }),
 };
 
-// ─── CRYPTO — PIN HASHING ─────────────────────────────────────────────────────
+// ─── CRYPTO — DEMO MODE ONLY ──────────────────────────────────────────────────
 async function hashPin(pin) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(pin));
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
 }
-
-// ─── DEMO PIN HASH (SHA-256 of "0000") ───────────────────────────────────────
 const DEMO_PIN_HASH = "9af15b336e6a9619928537df30b2e6a2376569fcf9d7e773eccede65606529a0";
 
 // ─── PUSH NOTIFICATIONS ───────────────────────────────────────────────────────
@@ -152,34 +120,18 @@ function urlB64ToUint8Array(base64String) {
   return Uint8Array.from([...rawData].map(c => c.charCodeAt(0)));
 }
 
-async function subscribeToPush(memberId) {
+// askPermission=false: silent re-sync on app open (never prompts).
+async function subscribeToPush({ askPermission = true } = {}) {
   try {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-      console.warn('Push not supported');
-      return null;
-    }
-    // iOS 16.4+ PWA: must request permission explicitly first
-    if ('Notification' in window) {
-      const perm = await Notification.requestPermission();
-      if (perm !== 'granted') {
-        console.warn('Notification permission denied:', perm);
-        return null;
-      }
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return null;
+    if (Notification.permission !== 'granted') {
+      if (!askPermission) return null;
+      if (await Notification.requestPermission() !== 'granted') return null;
     }
     const reg = await navigator.serviceWorker.ready;
-    let sub = await reg.pushManager.getSubscription();
-    if (sub) {
-      // Already subscribed — just re-save to DB
-      const subJson = sub.toJSON();
-      await savePushSub(memberId, subJson);
-      return sub;
-    }
-    sub = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlB64ToUint8Array(VAPID_PUBLIC_KEY),
-    });
-    const subJson = sub.toJSON();
-    await savePushSub(memberId, subJson);
+    const sub = await reg.pushManager.getSubscription()
+      || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8Array(VAPID_PUBLIC_KEY) });
+    await api.pushSave(sub.toJSON());
     return sub;
   } catch (e) {
     console.warn('Push subscribe failed:', e.message);
@@ -187,92 +139,43 @@ async function subscribeToPush(memberId) {
   }
 }
 
-async function savePushSub(memberId, subJson) {
-  await fetch(SUPABASE_URL + '/rest/v1/push_subscriptions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'apikey': SUPABASE_ANON_KEY,
-      'Authorization': 'Bearer ' + SUPABASE_ANON_KEY,
-      'Prefer': 'resolution=merge-duplicates'
-    },
-    body: JSON.stringify({
-      member_id: memberId,
-      endpoint: subJson.endpoint,
-      p256dh: subJson.keys?.p256dh,
-      auth: subJson.keys?.auth,
-    })
-  });
-}
-
-async function sendPushToAll(payload) {
+// Server builds the notification from the DB row (kind + id), so content can't be spoofed.
+async function sendPush(kind, refId) {
   try {
-    const db = await sb.from('push_subscriptions');
-    const { data: subs } = await db.select('*');
-    if (!subs || !subs.length) return;
-    const unique = Object.values(subs.reduce((acc, s) => { acc[s.endpoint] = s; return acc; }, {}));
-    const subscriptions = unique.map(s => ({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }));
     await fetch('/api/push', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ subscriptions, payload }),
+      body: JSON.stringify({ token: getToken(), kind, refId }),
     });
   } catch (e) {
-    console.warn('sendPushToAll failed:', e.message);
+    console.warn('sendPush failed:', e.message);
   }
 }
 
-async function sendPushToInactive(payload, excludeMemberId, presenceMap) {
-  try {
-    const db = await sb.from('push_subscriptions');
-    let { data: subs } = await db.select('*');
-    if (!subs || !subs.length) return;
-    const now = Date.now();
-    const inactive = subs.filter(s => {
-      if (s.member_id === excludeMemberId) return false;
-      const last = presenceMap[s.member_id];
-      if (!last) return true;
-      return (now - new Date(last).getTime()) > 10000;
-    });
-    if (!inactive.length) return;
-    const subscriptions = inactive.map(s => ({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }));
-    await fetch('/api/push', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ subscriptions, payload }),
-    });
-  } catch (e) {
-    console.warn('sendPushToInactive failed:', e.message);
-  }
-}
-// ─── SESSION PERSISTENCE ──────────────────────────────────────────────────────
-const SESSION_KEY = "lsc_session_v1";
-function saveSession(member) {
-  try { sessionStorage.setItem(SESSION_KEY, JSON.stringify({ id: member.id, name: member.name, role: member.role })); } catch(_) {}
-}
-function loadSession() {
-  try { const s = sessionStorage.getItem(SESSION_KEY); return s ? JSON.parse(s) : null; } catch(_) { return null; }
-}
-function clearSession() {
-  try { sessionStorage.removeItem(SESSION_KEY); } catch(_) {}
-}
-
-// ─── TEAM CONFIG (names + default PINs for initial seeding) ─────────────────
+// ─── TEAM CONFIG — fallback list; replaced by live members from the server ──
 const TEAM_CONFIG = [
-  { id: "S",  name: "Samuel",   defaultPin: "1234", role: "admin"  },
-  { id: "L",  name: "Larry",    defaultPin: "1111", role: "member" },
-  { id: "K",  name: "Kinsley",  defaultPin: "2222", role: "member" },
-  { id: "J",  name: "Jeremiah", defaultPin: "3333", role: "member" },
-  { id: "R",  name: "Rachel",   defaultPin: "4444", role: "member" },
-  { id: "Jo", name: "Joseph",   defaultPin: "5555", role: "member" },
-  { id: "Sh", name: "Shobande", defaultPin: "6666", role: "member" },
-  { id: "C",  name: "Clement",  defaultPin: "7777", role: "member" },
-  { id: "O",  name: "Oma",      defaultPin: "8888", role: "member" },
-  { id: "B",  name: "Bromella", defaultPin: "9999", role: "member" },
-  { id: "G",  name: "Gbenga",   defaultPin: "1212", role: "member" },
-  { id: "Bi", name: "Biodun",   defaultPin: "3434", role: "member" },
-  { id: "GL", name: "Gladys",   defaultPin: "5656", role: "member" },
+  { id: "S",  name: "Samuel",   role: "admin"  },
+  { id: "L",  name: "Larry",    role: "member" },
+  { id: "K",  name: "Kinsley",  role: "member" },
+  { id: "J",  name: "Jeremiah", role: "member" },
+  { id: "R",  name: "Rachel",   role: "member" },
+  { id: "Jo", name: "Joseph",   role: "member" },
+  { id: "Sh", name: "Shobande", role: "member" },
+  { id: "C",  name: "Clement",  role: "member" },
+  { id: "O",  name: "Oma",      role: "member" },
+  { id: "B",  name: "Bromella", role: "member" },
+  { id: "G",  name: "Gbenga",   role: "member" },
+  { id: "Bi", name: "Biodun",   role: "member" },
+  { id: "GL", name: "Gladys",   role: "member" },
 ];
+
+// Original 13 — keeps already-published rosters (up to Q1 2026) unchanged.
+const LEGACY_ROSTER_IDS = TEAM_CONFIG.map(t => t.id);
+
+function setTeam(members) {
+  TEAM_CONFIG.splice(0, TEAM_CONFIG.length, ...members.map(m => ({ id: m.id, name: m.name, role: m.role })));
+  buildQuarters();
+}
 
 const DUTY_ROLES = [
   { id: "gate-early",   label: "At the Gate",    time: "7:30 – 9:00 AM",     icon: "🚪", color: "#C8A96E" },
@@ -313,9 +216,9 @@ function seededShuffle(arr, seed) {
   return a;
 }
 
-function genQuarter(label, qs, yr) {
+function genQuarter(label, qs, yr, memberIds) {
   const sundays = getSundaysInQ(qs, yr);
-  const ids = seededShuffle(TEAM_CONFIG.map(t => t.id), yr * 100 + qs + 7);
+  const ids = seededShuffle(memberIds, yr * 100 + qs + 7);
   const mmap = {};
   sundays.forEach(s => { if (!mmap[s.month]) mmap[s.month] = []; mmap[s.month].push(s); });
   return {
@@ -358,13 +261,20 @@ const Q1_2025 = {
   ]
 };
 
-const QUARTERS = {
-  "Q1-2025": Q1_2025,
-  "Q2-2025": genQuarter("Q2 2025", 3, 2025),
-  "Q3-2025": genQuarter("Q3 2025", 6, 2025),
-  "Q4-2025": genQuarter("Q4 2025", 9, 2025),
-  "Q1-2026": genQuarter("Q1 2026", 0, 2026),
-};
+// Rosters generate automatically from Q2 2025 through next quarter — never run out.
+const QUARTERS = {};
+function buildQuarters() {
+  Object.keys(QUARTERS).forEach(k => delete QUARTERS[k]);
+  QUARTERS["Q1-2025"] = Q1_2025;
+  const now = new Date();
+  const lastIdx = now.getFullYear() * 4 + Math.floor(now.getMonth() / 3) + 1; // next quarter
+  for (let idx = 2025 * 4 + 1; idx <= lastIdx; idx++) {
+    const yr = Math.floor(idx / 4), q = idx % 4;
+    const ids = idx <= 2026 * 4 ? LEGACY_ROSTER_IDS : TEAM_CONFIG.map(t => t.id);
+    QUARTERS[`Q${q + 1}-${yr}`] = genQuarter(`Q${q + 1} ${yr}`, q * 3, yr, ids);
+  }
+}
+buildQuarters();
 
 function findTodayRoster() {
   const n = new Date(), d = n.getDate(), m = n.getMonth(), y = n.getFullYear();
@@ -410,7 +320,6 @@ function PinPad({ member, onSuccess, onCancel }) {
   const [shake, setShake] = useState(false);
   const [hint, setHint] = useState("");
   const [checking, setChecking] = useState(false);
-  const [attempts, setAttempts] = useState(0);
   const [lockedUntil, setLockedUntil] = useState(null);
   const [lockTick, setLockTick] = useState(0);
 
@@ -425,6 +334,7 @@ function PinPad({ member, onSuccess, onCancel }) {
 
   const isLocked = lockedUntil && Date.now() < lockedUntil;
   const lockSecondsLeft = isLocked ? Math.ceil((lockedUntil - Date.now()) / 1000) : 0;
+  const lockLabel = lockSecondsLeft > 90 ? `${Math.ceil(lockSecondsLeft / 60)} min` : `${lockSecondsLeft}s`;
 
   const press = async d => {
     if (pin.length >= 4 || checking || isLocked) return;
@@ -432,26 +342,28 @@ function PinPad({ member, onSuccess, onCancel }) {
     setPin(next);
     if (next.length === 4) {
       setChecking(true);
-      setTimeout(async () => {
-        const inputHash = await hashPin(next);
-        if (inputHash === member.pin_hash) {
-          setAttempts(0);
-          onSuccess();
+      const fail = msg => {
+        setShake(true); setHint(msg);
+        setTimeout(() => { setPin(""); setShake(false); setChecking(false); }, 800);
+      };
+      if (IS_DEMO) {
+        if (await hashPin(next) === member.pin_hash) onSuccess({ member, token: null });
+        else fail("Incorrect PIN.");
+        return;
+      }
+      try {
+        const res = await api.login(member.id, next);
+        if (res.token) { setHint(""); onSuccess(res); return; }
+        if (res.error === "locked") {
+          setLockedUntil(Date.now() + (res.minutes || 15) * 60000);
+          fail(`Too many attempts. Locked for ${res.minutes || 15} min.`);
         } else {
-          const newAttempts = attempts + 1;
-          setAttempts(newAttempts);
-          setShake(true);
-          if (newAttempts >= 5) {
-            setLockedUntil(Date.now() + 30000);
-            setHint("Too many attempts. Locked for 30s.");
-            setAttempts(0);
-          } else {
-            setHint(`Incorrect PIN. ${5 - newAttempts} attempt${5 - newAttempts === 1 ? "" : "s"} left.`);
-          }
-          setTimeout(() => { setPin(""); setShake(false); setChecking(false); }, 800);
-          setTimeout(() => { if (newAttempts < 5) setHint(""); }, 2500);
+          const left = res.attempts_left;
+          fail(left != null ? `Incorrect PIN. ${left} attempt${left === 1 ? "" : "s"} left.` : "Incorrect PIN.");
         }
-      }, 100);
+      } catch (e) {
+        fail("Can't reach server. Check your connection.");
+      }
     }
   };
 
@@ -462,7 +374,7 @@ function PinPad({ member, onSuccess, onCancel }) {
           <div style={{ fontSize: 9, color: C.muted, letterSpacing: 3, textTransform: "uppercase", marginBottom: 2 }}>Enter PIN</div>
           <div style={{ fontSize: 17, fontWeight: "bold", color: C.gold }}>{member.name}</div>
           {hint && <div style={{ fontSize: 11, color: C.red, marginTop: 5 }}>{hint}</div>}
-          {isLocked && <div style={{ fontSize: 10, color: C.red, marginTop: 3 }}>🔒 Locked — wait {lockSecondsLeft}s</div>}
+          {isLocked && <div style={{ fontSize: 10, color: C.red, marginTop: 3 }}>🔒 Locked — wait {lockLabel}</div>}
           {checking && !isLocked && <div style={{ fontSize: 10, color: C.amber, marginTop: 3 }}>Verifying...</div>}
         </div>
         <div style={{ display: "flex", justifyContent: "center", gap: 14, marginBottom: 20, transform: shake ? "translateX(-5px)" : "none", transition: "transform 0.1s" }}>
@@ -603,7 +515,6 @@ function MainApp() {
   const [selectedMember, setSelectedMember] = useState(null);
   const [appLoading, setAppLoading] = useState(true);
   const [loadMsg, setLoadMsg] = useState("Loading...");
-  const [seeding, setSeeding] = useState(false);
 
   // Data state
   const [clockedIn, setClockedIn] = useState({});   // memberId -> event row
@@ -649,11 +560,9 @@ function MainApp() {
   const audioCtx = useRef(null);
   const audioUnlocked = useRef(false);
   const msgEndRef = useRef(null);
-  const realtimeRef = useRef(null);
   const emergencyTimerRef = useRef(null);
   const msgPollRef = useRef(null);
   const lastMsgIdRef = useRef(0);
-  const emergencyPollRef = useRef(null);
   const lastEmergencyIdRef = useRef(0);
 
   // Demo mode state mirrors
@@ -689,6 +598,12 @@ function MainApp() {
   }, []);
 
   // ── LOAD & INIT ──
+  const loggedInRef = useRef(null);
+  useEffect(() => { loggedInRef.current = loggedIn; }, [loggedIn]);
+  const lastClockIdRef = useRef(0);
+  const syncBusyRef = useRef(false);
+  const fullPollRef = useRef(null);
+
   useEffect(() => {
     initApp();
     const timer = setInterval(() => {
@@ -696,203 +611,174 @@ function MainApp() {
       const n = new Date();
       if (n.getDay() === 0 && n.getHours() === 14 && n.getMinutes() === 0 && n.getSeconds() < 5) buildReport();
     }, 1000);
-    const n = new Date(); const m = n.getMonth(); const y = n.getFullYear();
-    const qm = { 0:"Q1",1:"Q1",2:"Q1",3:"Q2",4:"Q2",5:"Q2",6:"Q3",7:"Q3",8:"Q3",9:"Q4",10:"Q4",11:"Q4" };
-    const qk = `${qm[m]}-${y}`; if (QUARTERS[qk]) { setRosterQ(qk); setRosterMonth(0); }
-    return () => { clearInterval(timer); if (realtimeRef.current) realtimeRef.current.unsubscribe(); if (emergencyTimerRef.current) clearTimeout(emergencyTimerRef.current); if (msgPollRef.current) clearInterval(msgPollRef.current); if (emergencyPollRef.current) clearInterval(emergencyPollRef.current); };
+    const n = new Date();
+    const qk = `Q${Math.floor(n.getMonth() / 3) + 1}-${n.getFullYear()}`;
+    if (QUARTERS[qk]) { setRosterQ(qk); setRosterMonth(n.getMonth() % 3); }
+    const onExpired = () => { stopSync(); clearSession(); setLoggedIn(null); setLoginStep("select"); };
+    const onVisible = () => { if (document.visibilityState === "visible" && getToken()) syncOnce(); };
+    window.addEventListener("lsc:session-expired", onExpired);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer); stopSync(); stopAlarmLoop();
+      window.removeEventListener("lsc:session-expired", onExpired);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, []);
 
   async function initApp() {
     setLoadMsg("Connecting...");
     if (IS_DEMO) {
       setMembers(TEAM_CONFIG.map(m => ({ ...m, pin_hash: DEMO_PIN_HASH })));
-      const saved = loadSession();
-      if (saved) { setLoggedIn({ ...saved, pin_hash: DEMO_PIN_HASH }); }
       setAppLoading(false);
       return;
     }
     try {
       setLoadMsg("Loading team members...");
-      const db = await sb.from("members");
-      const { data, error } = await db.select();
-      if (error) throw new Error("Cannot reach server");
-      if (!data || data.length === 0) {
-        setMembers([]);
-        setAppLoading(false);
-        return;
+      const list = await api.members();
+      setTeam(list);
+      setMembers(list);
+      if (getToken()) {
+        setLoadMsg("Loading duty data...");
+        await enterApp();
       }
-      setMembers(data);
-      await loadAllData();
-      setupRealtime();
-      const saved = loadSession();
-      if (saved) {
-        const fullMember = data.find(m => m.id === saved.id);
-        if (fullMember) setLoggedIn(fullMember);
-        else clearSession();
-      }
-      setAppLoading(false);
     } catch (e) {
-      setNetError(e.message);
-      setAppLoading(false);
+      setNetError("Cannot reach server. Check your connection.");
     }
+    setAppLoading(false);
   }
 
-  async function loadAllData() {
+  // Called after login or on app open with a saved session.
+  async function enterApp() {
     try {
-      const db_clock = await sb.from("clock_events");
-      const { data: ce } = await db_clock.select("*", { order: "timestamp.desc", limit: 500 });
-      if (ce) {
-        setClockEvents(ce);
-        // Build clockedIn from today's events
-        const today = new Date(); today.setHours(0, 0, 0, 0);
-        const todayEvents = ce.filter(e => new Date(e.timestamp) >= today);
-        const ci = {};
-        todayEvents.forEach(e => {
-          if (e.action === "Clock In") ci[e.member_id] = e;
-          if (e.action === "Clock Out") delete ci[e.member_id];
-        });
-        setClockedIn(ci);
-      }
-
-      const db_inc = await sb.from("incidents");
-      const { data: inc } = await db_inc.select("*", { order: "timestamp.desc" });
-      if (inc) setIncidents(inc);
-
-      const db_msg = await sb.from("messages");
-      const { data: msgs } = await db_msg.select("*", { order: "timestamp.asc", limit: 200 });
-      if (msgs) setMessages(msgs);
-
-      const db_ann = await sb.from("announcements");
-      const { data: ann } = await db_ann.select("*", { order: "timestamp.desc" });
-      if (ann) setAnnouncements(ann);
-
-      const db_em = await sb.from("emergency_alerts");
-      const { data: em } = await db_em.select("*", { filter: "active=eq.true", order: "timestamp.desc", limit: 1 });
-      if (em && em.length > 0) setEmergencyAlert(em[0]);
-
-      const db_cv = await sb.from("cover_requests");
-      const { data: cv } = await db_cv.select("*", { order: "timestamp.desc" });
-      if (cv) setCoverRequests(cv);
-
-      const db_se = await sb.from("special_events");
-      const { data: se } = await db_se.select("*", { order: "event_date.asc" });
-      if (se) setSpecialEvents(se);
-
-      const db_ab = await sb.from("absence_notes");
-      const { data: ab } = await db_ab.select("*");
-      if (ab) {
-        const abMap = {};
-        ab.forEach(a => { abMap[a.member_id] = a; });
-        setAbsenceNotes(abMap);
-      }
+      const d = await api.load();
+      applyAll(d);
+      setLoggedIn(d.me);
+      saveSession(getToken(), d.me);
+      if (d.me.must_change_pin) setChangePinModal("forced");
+      startSync();
+      subscribeToPush({ askPermission: false }).then(sub => { if (sub) setNotifPermission("granted"); });
     } catch (e) {
-      console.error("Data load error:", e);
+      if (e.message === "invalid_session") { clearSession(); return; }
+      throw e;
     }
   }
 
-  function setupRealtime() {
-    const ch = sb.channel("public:all");
-    ch.on("INSERT", "public", "messages", payload => {
-      setMessages(prev => [...prev, payload.new]);
-    });
-    ch.on("INSERT", "public", "clock_events", payload => {
-      const e = payload.new;
-      setClockEvents(prev => [e, ...prev]);
-      if (e.action === "Clock In") setClockedIn(prev => ({ ...prev, [e.member_id]: e }));
-      if (e.action === "Clock Out") setClockedIn(prev => { const c = { ...prev }; delete c[e.member_id]; return c; });
-    });
-    ch.on("INSERT", "public", "emergency_alerts", payload => {
-      setEmergencyAlert(payload.new);
-      playAlarm();
-      // Keep ringing every 6 seconds until dismissed
-      if (emergencyTimerRef.current) clearInterval(emergencyTimerRef.current);
-      emergencyTimerRef.current = setInterval(() => {
-        setEmergencyAlert(prev => {
-          if (prev) {
-            playAlarm();
-            if (!isIOS() && navigator.vibrate) navigator.vibrate([300,100,300,100,300,100,500,100,500,100,500,200,800]);
-            return prev;
-          }
-          clearInterval(emergencyTimerRef.current);
-          return null;
-        });
-      }, 6000);
-    });
-    ch.on("UPDATE", "public", "emergency_alerts", payload => {
-      if (!payload.new.active) setEmergencyAlert(null);
-    });
-    ch.on("INSERT", "public", "announcements", payload => {
-      setAnnouncements(prev => [payload.new, ...prev]);
-    });
-    ch.on("INSERT", "public", "cover_requests", payload => {
-      setCoverRequests(prev => [payload.new, ...prev]);
-    });
-    ch.on("UPDATE", "public", "cover_requests", payload => {
-      setCoverRequests(prev => prev.map(c => c.id === payload.new.id ? payload.new : c));
-    });
-    ch.subscribe();
-    realtimeRef.current = ch;
-    startMsgPolling();
-    startEmergencyPolling();
+  function computeClockedIn(events) {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const ci = {};
+    events.filter(e => new Date(e.timestamp) >= today)
+      .sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp))
+      .forEach(e => {
+        if (e.action === "Clock In") ci[e.member_id] = e;
+        if (e.action === "Clock Out") delete ci[e.member_id];
+      });
+    return ci;
   }
 
-  function startMsgPolling() {
+  const byId = rows => Object.values(rows.reduce((acc, r) => { acc[r.id] = r; return acc; }, {}));
+
+  function mergeMessages(rows) {
+    if (!rows.length) return;
+    lastMsgIdRef.current = Math.max(lastMsgIdRef.current, ...rows.map(r => r.id));
+    setMessages(prev => byId([...prev, ...rows]).sort((a, b) => a.id - b.id).slice(-200));
+  }
+
+  function mergeClockEvents(rows) {
+    if (!rows.length) return;
+    lastClockIdRef.current = Math.max(lastClockIdRef.current, ...rows.map(r => r.id));
+    setClockEvents(prev => {
+      const next = byId([...rows, ...prev]).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)).slice(0, 500);
+      setClockedIn(computeClockedIn(next));
+      return next;
+    });
+  }
+
+  function applyAll(d) {
+    lastMsgIdRef.current = 0; lastClockIdRef.current = 0;
+    setMessages([]); setClockEvents([]);
+    mergeMessages(d.messages || []);
+    mergeClockEvents(d.clock_events || []);
+    setIncidents(d.incidents || []);
+    setAnnouncements(d.announcements || []);
+    setCoverRequests(d.cover_requests || []);
+    setSpecialEvents(d.special_events || []);
+    const abMap = {};
+    (d.absence_notes || []).forEach(a => { abMap[a.member_id] = a; });
+    setAbsenceNotes(abMap);
+    handleEmergency(d.emergency);
+  }
+
+  // ── SYNC — one light request every 2s while open, full refresh every 30s ──
+  async function syncOnce() {
+    if (syncBusyRef.current || !getToken()) return;
+    syncBusyRef.current = true;
+    try {
+      const d = await api.sync(lastMsgIdRef.current, lastClockIdRef.current);
+      const me = loggedInRef.current?.id;
+      if (lastMsgIdRef.current && d.messages.some(m => m.sender_id !== me)) playMsgBeep();
+      mergeMessages(d.messages);
+      mergeClockEvents(d.clock_events);
+      handleEmergency(d.emergency);
+    } catch (_) {
+    } finally {
+      syncBusyRef.current = false;
+    }
+  }
+
+  function startSync() {
+    stopSync();
+    msgPollRef.current = setInterval(syncOnce, 2000);
+    fullPollRef.current = setInterval(async () => {
+      try { applyAll(await api.load()); } catch (_) {}
+    }, 30000);
+  }
+
+  function stopSync() {
     if (msgPollRef.current) clearInterval(msgPollRef.current);
-    msgPollRef.current = setInterval(async () => {
-      try {
-        const db = await sb.from("messages");
-        const { data } = await db.select("*", { order: "timestamp.asc", limit: 200 });
-        if (data && data.length > 0) {
-          const latestId = data[data.length - 1].id;
-          if (latestId !== lastMsgIdRef.current) {
-            if (lastMsgIdRef.current !== 0) {
-              const latestMsg = data[data.length - 1];
-              if (latestMsg.sender_id !== (loggedIn ? loggedIn.id : null)) {
-                playMsgBeep();
-              }
-            }
-            lastMsgIdRef.current = latestId;
-            setMessages(data);
-          }
-        }
-      } catch(e) {}
-    }, 3000);
+    if (fullPollRef.current) clearInterval(fullPollRef.current);
+    msgPollRef.current = fullPollRef.current = null;
   }
 
-  function startEmergencyPolling() {
-    if (emergencyPollRef.current) clearInterval(emergencyPollRef.current);
-    emergencyPollRef.current = setInterval(async () => {
-      try {
-        const db = await sb.from("emergency_alerts");
-        const { data } = await db.select("*", { filter: "active=eq.true", order: "timestamp.desc", limit: 1 });
-        if (data && data.length > 0) {
-          const alert = data[0];
-          if (alert.id !== lastEmergencyIdRef.current) {
-            lastEmergencyIdRef.current = alert.id;
-            setEmergencyAlert(alert);
-            playAlarm();
-            if (!isIOS() && navigator.vibrate) navigator.vibrate([300,100,300,100,300,100,500,100,500,100,500,200,800]);
-            if (emergencyTimerRef.current) clearInterval(emergencyTimerRef.current);
-            emergencyTimerRef.current = setInterval(() => {
-              setEmergencyAlert(prev => {
-                if (prev) {
-                  playAlarm();
-                  if (!isIOS() && navigator.vibrate) navigator.vibrate([300,100,300,100,300,100,500,200,800]);
-                  return prev;
-                }
-                clearInterval(emergencyTimerRef.current);
-                return null;
-              });
-            }, 6000);
-          }
-        } else {
-          // No active alerts — clear if we had one
-          if (lastEmergencyIdRef.current !== 0) {
-            lastEmergencyIdRef.current = 0;
-          }
-        }
-      } catch(e) {}
-    }, 2000);
+  // Any device: new active alert → ring; alert cleared (admin dismissed) → stop everywhere.
+  function handleEmergency(alert) {
+    if (alert) {
+      if (alert.id !== lastEmergencyIdRef.current) {
+        lastEmergencyIdRef.current = alert.id;
+        setEmergencyAlert(alert);
+        startAlarmLoop();
+      }
+    } else if (lastEmergencyIdRef.current) {
+      lastEmergencyIdRef.current = 0;
+      setEmergencyAlert(null);
+      stopAlarmLoop();
+    }
+  }
+
+  function startAlarmLoop() {
+    stopAlarmLoop();
+    playAlarm();
+    emergencyTimerRef.current = setInterval(() => {
+      if (lastEmergencyIdRef.current) playAlarm(); else stopAlarmLoop();
+    }, 6000);
+  }
+
+  function stopAlarmLoop() {
+    if (emergencyTimerRef.current) { clearInterval(emergencyTimerRef.current); clearTimeout(emergencyTimerRef.current); }
+    emergencyTimerRef.current = null;
+  }
+
+  async function handleLogin(res) {
+    if (IS_DEMO) { setLoggedIn(res.member); setLoginStep("select"); setTab("home"); return; }
+    saveSession(res.token, res.member);
+    setLoginStep("select"); setTab("home");
+    try { await enterApp(); } catch (_) { setNetError("Signed in, but couldn't load data. Check your connection."); }
+    subscribeToPush().then(sub => setNotifPermission(sub ? "granted" : ("Notification" in window ? Notification.permission : "unavailable")));
+  }
+
+  async function logout() {
+    await api.logout();
+    stopSync(); stopAlarmLoop(); clearSession();
+    setLoggedIn(null); setTab("home");
   }
 
   // ── ALARM ──
@@ -931,26 +817,6 @@ function MainApp() {
     if (!isIOS() && navigator.vibrate) navigator.vibrate([80, 40, 80]);
   }, []);
 
-  // ── SEED MEMBERS ──
-  async function seedMembers() {
-    setSeeding(true);
-    try {
-      const db = await sb.from("members");
-      for (const m of TEAM_CONFIG) {
-        const hash = await hashPin(m.defaultPin);
-        await db.insert({ id: m.id, name: m.name, pin_hash: hash, role: m.role });
-      }
-      const { data } = await (await sb.from("members")).select();
-      setMembers(data || []);
-      // Seed welcome message
-      await (await sb.from("announcements")).insert({ text: "Welcome to The Living Shield LSC Abuja Safety Unit. May God guide your watch. 🙏", author: "Admin" });
-    } catch (e) {
-      console.error("Seed error:", e);
-    }
-    setSeeding(false);
-  }
-
-  // ── CLOCK IN/OUT ──
   async function doClockIn(memberId, roleId) {
     const role = DUTY_ROLES.find(r => r.id === roleId);
     const member = getMember(memberId);
@@ -960,10 +826,8 @@ function MainApp() {
       setDemoClockEvents(prev => [e, ...prev]);
       setClockedIn(prev => ({ ...prev, [memberId]: e }));
     } else {
-      try {
-        const { data } = await (await sb.from("clock_events")).insert(row);
-        if (data?.[0]) setClockedIn(prev => ({ ...prev, [memberId]: data[0] }));
-      } catch (e) { setNetError("Clock-in failed. Check connection."); }
+      try { mergeClockEvents([await api.write("clock", row)]); }
+      catch (e) { setNetError("Clock-in failed. Check connection."); }
     }
   }
 
@@ -975,10 +839,8 @@ function MainApp() {
       setDemoClockEvents(prev => [{ ...row, id: Date.now(), timestamp: new Date().toISOString() }, ...prev]);
       setClockedIn(prev => { const c = { ...prev }; delete c[memberId]; return c; });
     } else {
-      try {
-        await (await sb.from("clock_events")).insert(row);
-        setClockedIn(prev => { const c = { ...prev }; delete c[memberId]; return c; });
-      } catch (e) { setNetError("Clock-out failed. Check connection."); }
+      try { mergeClockEvents([await api.write("clock", row)]); }
+      catch (e) { setNetError("Clock-out failed. Check connection."); }
     }
   }
 
@@ -1010,7 +872,9 @@ function MainApp() {
   // ── MEMBER STATS ──
   const getMemberStats = useCallback(memberId => {
     const allEvents = IS_DEMO ? demoClockEvents : clockEvents;
-    const allSundays = Object.values(QUARTERS).flatMap(q => q.months.flatMap(m => m.sundays));
+    const now = new Date();
+    const allSundays = Object.values(QUARTERS).flatMap(q => q.months.flatMap(m => m.sundays))
+      .filter(s => new Date(s.year, s.month, s.dateNum) <= now);
     const scheduled = allSundays.filter(s => Object.values(s.slots).some(pairs => pairs.some(pair => pair.includes(memberId)))).length;
     const present = allEvents.filter(e => e.member_id === memberId && e.action === "Clock In").length;
     const pct = scheduled > 0 ? Math.round((present / scheduled) * 100) : 0;
@@ -1019,70 +883,81 @@ function MainApp() {
 
   // ── SEND MESSAGE ──
   async function sendMessage() {
-    if (!msgText.trim()) return;
-    const row = { sender_id: loggedIn.id, sender_name: loggedIn.name, text: msgText.trim() };
-    if (IS_DEMO) {
-      setDemoMessages(prev => [...prev, { ...row, id: Date.now(), timestamp: new Date().toISOString() }]);
-    } else {
-      try { await (await sb.from("messages")).insert(row); } catch (e) { setNetError("Message failed."); }
-    }
+    const text = msgText.trim();
+    if (!text) return;
     setMsgText("");
+    if (IS_DEMO) {
+      setDemoMessages(prev => [...prev, { sender_id: loggedIn.id, sender_name: loggedIn.name, text, id: Date.now(), timestamp: new Date().toISOString() }]);
+      return;
+    }
+    try {
+      const r = await api.write("message", { text });
+      mergeMessages([r]);
+      sendPush("chat", r.id);
+    } catch (e) {
+      setMsgText(text);
+      alert("Message not sent. Check your connection.");
+    }
   }
 
   // ── FIRE EMERGENCY ──
   async function fireEmergency() {
-    if (!emergencyMsg.trim()) return;
-    playAlarm();
-    if (!isIOS() && navigator.vibrate) navigator.vibrate([300,100,300,100,300,100,500,100,500,100,500,200,800]);
-    if (!IS_DEMO) sendPushToAll({
-      type: 'emergency',
-      title: '🚨 EMERGENCY — LSC Safety',
-      body: emergencyMsg,
-      tag: 'emergency',
-      url: '/',
-    });
-    if (IS_DEMO) {
-      setEmergencyAlert({ message: emergencyMsg, raised_by: loggedIn.name, timestamp: new Date().toISOString() });
-      if (emergencyTimerRef.current) clearTimeout(emergencyTimerRef.current);
-      emergencyTimerRef.current = setTimeout(() => setEmergencyAlert(null), 30000);
-    } else {
-      try {
-        await (await sb.from("emergency_alerts")).insert({ message: emergencyMsg, raised_by: loggedIn.name, active: true });
-      } catch (e) { setNetError("Emergency alert failed."); }
-    }
+    const message = emergencyMsg.trim();
+    if (!message) return;
     setEmergencyModal(false);
     setEmergencyMsg("");
+    if (IS_DEMO) {
+      playAlarm();
+      setEmergencyAlert({ message, raised_by: loggedIn.name, timestamp: new Date().toISOString() });
+      if (emergencyTimerRef.current) clearTimeout(emergencyTimerRef.current);
+      emergencyTimerRef.current = setTimeout(() => setEmergencyAlert(null), 30000);
+      return;
+    }
+    try {
+      const r = await api.write("emergency_raise", { message });
+      handleEmergency(r);
+      await sendPush("emergency", r.id);
+    } catch (e) {
+      alert("⚠️ EMERGENCY ALERT FAILED TO SEND. Check connection and try again, or call the team directly.");
+    }
   }
 
   async function dismissEmergency() {
-    if (emergencyTimerRef.current) clearInterval(emergencyTimerRef.current);
-    setEmergencyAlert(null);
-    if (!IS_DEMO && emergencyAlert?.id) {
-      try { await (await sb.from("emergency_alerts")).update({ active: false }, `id=eq.${emergencyAlert.id}`); } catch (_) {}
-    }
+    if (IS_DEMO) { stopAlarmLoop(); setEmergencyAlert(null); return; }
+    try { await api.write("emergency_dismiss"); handleEmergency(null); }
+    catch (_) { alert("Could not dismiss. Check connection."); }
   }
+
+  // Stops the alarm on this phone only. Admin "Dismiss for All" ends it everywhere.
+  function acknowledgeAlarm() { stopAlarmLoop(); setEmergencyAlert(null); }
 
   // ── CHANGE PIN ──
   async function changePin() {
     if (newPin.length !== 4) { setPinMsg("PIN must be 4 digits"); return; }
     if (newPin !== pinConfirm) { setPinMsg("PINs do not match"); return; }
-    const hash = await hashPin(newPin);
     if (!IS_DEMO) {
-      try { await (await sb.from("members")).update({ pin_hash: hash }, `id=eq.${loggedIn.id}`); } catch (e) { setPinMsg("Update failed. Try again."); return; }
+      try {
+        const me = await api.changePin(newPin);
+        setLoggedIn(me);
+        saveSession(getToken(), me);
+      } catch (e) {
+        setPinMsg(e.message === "weak_pin" ? "Too easy to guess. Avoid 1234, 0000, repeats and old default PINs." : "Update failed. Try again.");
+        return;
+      }
     }
-    setMembers(prev => prev.map(m => m.id === loggedIn.id ? { ...m, pin_hash: hash } : m));
     setPinMsg("✓ PIN updated successfully");
     setTimeout(() => { setChangePinModal(false); setNewPin(""); setPinConfirm(""); setPinMsg(""); }, 1200);
   }
 
   // ── POST ANNOUNCEMENT ──
   async function postAnnouncement() {
-    if (!announcementText.trim()) return;
-    const row = { text: announcementText.trim(), author: loggedIn.name };
+    const text = announcementText.trim();
+    if (!text) return;
     if (IS_DEMO) {
-      setDemoAnnouncements(prev => [{ ...row, id: Date.now(), timestamp: new Date().toISOString() }, ...prev]);
+      setDemoAnnouncements(prev => [{ text, author: loggedIn.name, id: Date.now(), timestamp: new Date().toISOString() }, ...prev]);
     } else {
-      try { await (await sb.from("announcements")).insert(row); } catch (e) { setNetError("Post failed."); }
+      try { const r = await api.write("announcement_post", { text }); setAnnouncements(prev => [r, ...prev]); }
+      catch (e) { alert("Post failed. Check connection."); return; }
     }
     setAnnouncementText("");
   }
@@ -1090,11 +965,11 @@ function MainApp() {
   // ── SUBMIT INCIDENT ──
   async function submitIncident() {
     if (!incidentForm.reporter || !incidentForm.description) return;
-    const row = { ...incidentForm, reporter_id: loggedIn.id };
     if (IS_DEMO) {
-      setDemoIncidents(prev => [{ ...row, id: Date.now(), status: "open", timestamp: new Date().toISOString() }, ...prev]);
+      setDemoIncidents(prev => [{ ...incidentForm, reporter_id: loggedIn.id, id: Date.now(), status: "open", timestamp: new Date().toISOString() }, ...prev]);
     } else {
-      try { await (await sb.from("incidents")).insert(row); const { data } = await (await sb.from("incidents")).select("*", { order: "timestamp.desc" }); if (data) setIncidents(data); } catch (e) { setNetError("Submit failed."); }
+      try { const r = await api.write("incident_submit", incidentForm); setIncidents(prev => [r, ...prev]); }
+      catch (e) { alert("Submit failed. Check connection."); return; }
     }
     setIncidentForm({ reporter: "", location: "", type: "", description: "" });
   }
@@ -1104,11 +979,12 @@ function MainApp() {
     if (!loggedIn) return;
     const todayEntry = findTodayRoster();
     const myDuties = todayEntry ? getMemberDuties(loggedIn.id, todayEntry) : [];
-    const row = { requester_id: loggedIn.id, requester_name: loggedIn.name, duty_date: todayEntry?.date || "TBD", role_label: myDuties[0]?.label || "Duty", reason: coverForm.reason, status: "open" };
+    const row = { duty_date: todayEntry?.date || "TBD", role_label: myDuties[0]?.label || "Duty", reason: coverForm.reason };
     if (IS_DEMO) {
-      setDemoCoverRequests(prev => [{ ...row, id: Date.now(), timestamp: new Date().toISOString() }, ...prev]);
+      setDemoCoverRequests(prev => [{ ...row, requester_id: loggedIn.id, requester_name: loggedIn.name, status: "open", id: Date.now(), timestamp: new Date().toISOString() }, ...prev]);
     } else {
-      try { await (await sb.from("cover_requests")).insert(row); } catch (e) { setNetError("Request failed."); }
+      try { const r = await api.write("cover_request", row); setCoverRequests(prev => [r, ...prev]); }
+      catch (e) { alert("Request failed. Check connection."); return; }
     }
     setCoverModal(false);
     setCoverForm({ reason: "" });
@@ -1121,7 +997,8 @@ function MainApp() {
     if (IS_DEMO) {
       setDemoSpecialEvents(prev => [...prev, { ...row, id: Date.now() }]);
     } else {
-      try { const { data } = await (await sb.from("special_events")).insert(row); if (data) setSpecialEvents(prev => [...prev, ...data]); } catch (e) { setNetError("Schedule failed."); }
+      try { const r = await api.write("event_schedule", row); setSpecialEvents(prev => [...prev, r]); }
+      catch (e) { alert("Schedule failed. Check connection."); return; }
     }
     setSpecialModal(false);
     setSpecialForm({ title: "", date: "", time: "", description: "", assigned: [] });
@@ -1153,11 +1030,7 @@ function MainApp() {
         <div style={{ fontSize: 40, marginBottom: 12 }}>🛡️</div>
         <div style={{ fontSize: 10, letterSpacing: 4, color: C.gold, textTransform: "uppercase", marginBottom: 3 }}>✝ The Living Shield</div>
         <div style={{ fontSize: 18, fontWeight: "bold", color: "#f0e6c8", marginBottom: 6 }}>LSC Abuja Safety Unit</div>
-        <div style={{ fontSize: 12, color: C.muted, marginBottom: 24, textAlign: "center", maxWidth: 340, lineHeight: 1.7 }}>Supabase is connected but no members found. Click below to seed the initial 13 team members with default PINs.</div>
-        <button onClick={seedMembers} disabled={seeding} style={{ background: "linear-gradient(135deg,#1a1508,#2a2010)", border: `1px solid ${C.gold}`, color: C.gold, padding: "12px 28px", borderRadius: 10, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 13, fontWeight: "bold" }}>
-          {seeding ? "Setting up members..." : "⚙️ Initialize Team Members"}
-        </button>
-        <div style={{ fontSize: 10, color: C.dim, marginTop: 16, textAlign: "center" }}>Default PINs — Samuel: 1234 · Others: see documentation</div>
+        <div style={{ fontSize: 12, color: C.muted, marginBottom: 24, textAlign: "center", maxWidth: 340, lineHeight: 1.7 }}>No team members found. Ask the administrator to add members.</div>
       </div>
     );
   }
@@ -1204,8 +1077,8 @@ function MainApp() {
         )}
         {loginStep === "pin" && selectedMember && (
           IS_DEMO
-            ? <PinPad member={{ ...selectedMember, pin_hash: DEMO_PIN_HASH }} onSuccess={() => { setLoggedIn(selectedMember); saveSession(selectedMember); if (!IS_DEMO) subscribeToPush(selectedMember.id);setLoginStep("select"); setTab("home"); }} onCancel={() => { setLoginStep("select"); setSelectedMember(null); }} />
-            : <PinPad member={selectedMember} onSuccess={() => { setLoggedIn(selectedMember); saveSession(selectedMember); if (!IS_DEMO) subscribeToPush(selectedMember.id); setLoginStep("select"); setTab("home"); }} onCancel={() => { setLoginStep("select"); setSelectedMember(null); }} />
+            ? <PinPad member={{ ...selectedMember, pin_hash: DEMO_PIN_HASH }} onSuccess={handleLogin} onCancel={() => { setLoginStep("select"); setSelectedMember(null); }} />
+            : <PinPad member={selectedMember} onSuccess={handleLogin} onCancel={() => { setLoginStep("select"); setSelectedMember(null); }} />
         )}
       </div>
     );
@@ -1229,7 +1102,7 @@ function MainApp() {
             <div style={{ fontSize: 11, color: "#aa4444", marginBottom: 16 }}>Raised by {emergencyAlert.raised_by} · {fT(emergencyAlert.timestamp)}</div>
             <div style={{ fontSize: 13, color: "#ff8888", fontWeight: "bold", marginBottom: 18 }}>ALL TEAM — CONVERGE NOW</div>
             <div style={{ display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
-              <button onClick={dismissEmergency} style={{ background: "#2a0000", border: "1px solid #ff4444", color: "#ff6666", padding: "9px 22px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12 }}>✓ Acknowledged</button>
+              <button onClick={acknowledgeAlarm} style={{ background: "#2a0000", border: "1px solid #ff4444", color: "#ff6666", padding: "9px 22px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12 }}>✓ Acknowledged</button>
               {isAdmin && <button onClick={dismissEmergency} style={{ background: "#3a0000", border: "1px solid #ff4444", color: "#ff9999", padding: "9px 22px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12 }}>🔕 Dismiss for All</button>}
             </div>
           </div>
@@ -1248,7 +1121,7 @@ function MainApp() {
             <div style={{ fontSize: 15, fontWeight: "bold", color: C.gold, fontFamily: "monospace" }}>{currentTime.toLocaleTimeString("en-NG", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true })}</div>
             <div style={{ display: "flex", alignItems: "center", gap: 5, justifyContent: "flex-end", marginTop: 2 }}>
               <button onClick={() => setEmergencyModal(true)} style={{ background: "#2a0808", border: "2px solid #cc2222", color: "#ff6666", fontSize: 12, padding: "5px 14px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif", fontWeight: "bold", letterSpacing: 1 }}>🚨 ALERT</button>
-              <button onClick={() => { setLoggedIn(null); clearSession(); setTab("home"); }} style={{ background: "#2a1a1a", border: "1px solid #4a2a2a", color: C.red, fontSize: 9, padding: "2px 7px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif" }}>Logout</button>
+              <button onClick={logout} style={{ background: "#2a1a1a", border: "1px solid #4a2a2a", color: C.red, fontSize: 9, padding: "2px 7px", borderRadius: 9, cursor: "pointer", fontFamily: "Georgia, serif" }}>Logout</button>
             </div>
             <div style={{ fontSize: 9, color: isAdmin ? C.gold : C.muted, marginTop: 1 }}>{loggedIn.name}{isAdmin ? " · Admin" : ""}{IS_DEMO ? " · Demo" : ""}</div>
           </div>
@@ -1337,7 +1210,7 @@ function MainApp() {
                 <div style={{ fontSize: 10, color: "#7a5a8a", marginBottom: 8 }}>Role: {r.role_label} · {r.reason || "No reason given"}</div>
                 <button onClick={async () => {
                   if (IS_DEMO) { setDemoCoverRequests(prev => prev.map(x => x.id === r.id ? { ...x, status: "accepted", acceptor_name: loggedIn.name } : x)); }
-                  else { try { await (await sb.from("cover_requests")).update({ status: "accepted", acceptor_name: loggedIn.name }, `id=eq.${r.id}`); } catch (_) {} }
+                  else { try { const u = await api.write("cover_accept", { id: r.id }); setCoverRequests(prev => prev.map(c => c.id === u.id ? u : c)); } catch (_) { alert("Could not accept — it may already be covered."); } }
                 }} style={{ background: "#1a3a1a", border: "1px solid #4a8a4a", color: C.green, padding: "7px 14px", borderRadius: 7, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 11 }}>✓ I'll Cover</button>
               </div>
             ))}
@@ -1345,7 +1218,7 @@ function MainApp() {
             {!IS_DEMO && (
               <button onClick={async () => {
                 try {
-                  const sub = await subscribeToPush(loggedIn.id);
+                  const sub = await subscribeToPush();
                   const perm = ("Notification" in window) ? Notification.permission : "unavailable";
                   setNotifPermission(perm);
                   alert(sub ? "Notifications enabled!" : "Could not enable — permission: " + perm);
@@ -1521,7 +1394,7 @@ function MainApp() {
                         onClick={async () => {
                           const newStatus = inc.status === "closed" ? "open" : "closed";
                           if (IS_DEMO) { setDemoIncidents(prev => prev.map(i => i.id === inc.id ? { ...i, status: newStatus } : i)); }
-                          else { try { await (await sb.from("incidents")).update({ status: newStatus }, `id=eq.${inc.id}`); setIncidents(prev => prev.map(i => i.id === inc.id ? { ...i, status: newStatus } : i)); } catch (_) {} }
+                          else { try { await api.write("incident_status", { id: inc.id, status: newStatus }); setIncidents(prev => prev.map(i => i.id === inc.id ? { ...i, status: newStatus } : i)); } catch (_) {} }
                         }}>
                         {inc.status === "closed" ? "Closed" : "Open"}
                       </div>
@@ -1607,7 +1480,7 @@ function MainApp() {
                 </div>
                 <button onClick={async () => {
                   if (IS_DEMO) { setDemoAnnouncements(prev => prev.filter(x => x.id !== a.id)); }
-                  else { try { await (await sb.from("announcements")).delete(`id=eq.${a.id}`); setAnnouncements(prev => prev.filter(x => x.id !== a.id)); } catch (_) {} }
+                  else { try { await api.write("announcement_delete", { id: a.id }); setAnnouncements(prev => prev.filter(x => x.id !== a.id)); } catch (_) {} }
                 }} style={{ background: "#2a1a1a", border: "1px solid #4a2a2a", color: C.red, fontSize: 9, padding: "3px 7px", borderRadius: 6, cursor: "pointer", fontFamily: "Georgia, serif", flexShrink: 0 }}>Del</button>
               </div>
             ))}
@@ -1627,7 +1500,7 @@ function MainApp() {
                   <div style={{ fontSize: 13, fontWeight: "bold", color: "#d0b0e8" }}>{e.title}</div>
                   <button onClick={async () => {
                     if (IS_DEMO) { setDemoSpecialEvents(prev => prev.filter(x => x.id !== e.id)); }
-                    else { try { await (await sb.from("special_events")).delete(`id=eq.${e.id}`); setSpecialEvents(prev => prev.filter(x => x.id !== e.id)); } catch (_) {} }
+                    else { try { await api.write("event_delete", { id: e.id }); setSpecialEvents(prev => prev.filter(x => x.id !== e.id)); } catch (_) {} }
                   }} style={{ background: "transparent", border: "none", color: C.red, cursor: "pointer", fontSize: 11 }}>✕</button>
                 </div>
                 <div style={{ fontSize: 10, color: "#7a5a9a" }}>📅 {fDL(e.event_date || e.date)} · ⏰ {e.event_time || e.time}</div>
@@ -1736,7 +1609,7 @@ function MainApp() {
               setAbsenceNotes(prev => ({ ...prev, [absenceModal.id]: absenceForm }));
               if (!IS_DEMO) {
                 try {
-                  await (await sb.from("absence_notes")).insert({ member_id: absenceModal.id, type: absenceForm.type, note: absenceForm.note, service_date: new Date().toISOString().split("T")[0] });
+                  await api.write("absence_note", { member_id: absenceModal.id, type: absenceForm.type, note: absenceForm.note, service_date: new Date().toISOString().split("T")[0] });
                 } catch (_) {}
               }
               setAbsenceModal(null);
@@ -1843,9 +1716,10 @@ function MainApp() {
       )}
 
       {changePinModal && (
-        <Modal onClose={() => { setChangePinModal(false); setNewPin(""); setPinConfirm(""); setPinMsg(""); }}>
-          <div style={{ fontSize: 9, color: C.muted, textTransform: "uppercase", letterSpacing: 2, marginBottom: 2 }}>Change PIN</div>
-          <div style={{ fontSize: 15, fontWeight: "bold", color: C.gold, marginBottom: 14 }}>{loggedIn.name}</div>
+        <Modal onClose={() => { if (changePinModal === "forced") return; setChangePinModal(false); setNewPin(""); setPinConfirm(""); setPinMsg(""); }}>
+          <div style={{ fontSize: 9, color: C.muted, textTransform: "uppercase", letterSpacing: 2, marginBottom: 2 }}>{changePinModal === "forced" ? "Security update" : "Change PIN"}</div>
+          <div style={{ fontSize: 15, fontWeight: "bold", color: C.gold, marginBottom: changePinModal === "forced" ? 6 : 14 }}>{loggedIn.name}</div>
+          {changePinModal === "forced" && <div style={{ fontSize: 11, color: C.amber, marginBottom: 14, lineHeight: 1.5 }}>Please choose a new private PIN to continue. Don't reuse your old PIN or use 1234, 0000 or repeated digits.</div>}
           {[{ val: newPin, set: setNewPin, label: "New 4-digit PIN" }, { val: pinConfirm, set: setPinConfirm, label: "Confirm PIN" }].map((f, i) => (
             <div key={i} style={{ marginBottom: 10 }}>
               <label style={{ fontSize: 10, color: C.muted, display: "block", marginBottom: 3 }}>{f.label}</label>
@@ -1854,7 +1728,7 @@ function MainApp() {
           ))}
           {pinMsg && <div style={{ fontSize: 11, color: pinMsg.includes("✓") ? C.green : C.red, marginBottom: 8, textAlign: "center" }}>{pinMsg}</div>}
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            <button onClick={() => { setChangePinModal(false); setNewPin(""); setPinConfirm(""); setPinMsg(""); }} style={{ background: C.surface, border: `1px solid ${C.border}`, color: C.muted, padding: 10, borderRadius: 8, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12 }}>Cancel</button>
+            <button onClick={() => { if (changePinModal === "forced") { logout(); setChangePinModal(false); return; } setChangePinModal(false); setNewPin(""); setPinConfirm(""); setPinMsg(""); }} style={{ background: C.surface, border: `1px solid ${C.border}`, color: C.muted, padding: 10, borderRadius: 8, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12 }}>{changePinModal === "forced" ? "Sign out" : "Cancel"}</button>
             <button onClick={changePin} style={{ background: "linear-gradient(135deg,#1a1508,#2a2010)", border: `1px solid ${C.gold}`, color: C.gold, padding: 10, borderRadius: 8, cursor: "pointer", fontFamily: "Georgia, serif", fontSize: 12, fontWeight: "bold" }}>✓ Save PIN</button>
           </div>
         </Modal>

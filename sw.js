@@ -1,7 +1,7 @@
-// LSC Safety Unit — Service Worker v4
+// LSC Safety Unit — Service Worker v6
 // Handles: caching + push notifications + notification clicks
 
-const CACHE_NAME = 'lsc-safety-v5';
+const CACHE_NAME = 'lsc-safety-v6';
 const CACHE_URLS = [
   '/',
   '/index.html',
@@ -29,26 +29,29 @@ self.addEventListener('activate', event => {
   );
 });
 
-// ── FETCH (cache first) ──
+// ── FETCH ──
+// App page: network first (so updates reach phones), cached copy when offline.
+// Everything else: cache first.
 self.addEventListener('fetch', event => {
-  if (event.request.url.includes('supabase.co')) return;
-  if (event.request.url.includes('/api/')) return;
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  if (req.url.includes('supabase.co') || req.url.includes('/api/')) return;
+
+  if (req.mode === 'navigate' || req.destination === 'document') {
+    event.respondWith(
+      fetch(req).then(res => {
+        if (res.ok) { const c = res.clone(); caches.open(CACHE_NAME).then(cache => cache.put('/index.html', c)); }
+        return res;
+      }).catch(() => caches.match('/index.html'))
+    );
+    return;
+  }
 
   event.respondWith(
-    caches.match(event.request).then(cached => {
-      if (cached) return cached;
-      return fetch(event.request).then(response => {
-        if (response.ok && event.request.method === 'GET') {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then(cache => cache.put(event.request, clone));
-        }
-        return response;
-      }).catch(() => {
-        if (event.request.destination === 'document') {
-          return caches.match('/index.html');
-        }
-      });
-    })
+    caches.match(req).then(cached => cached || fetch(req).then(res => {
+      if (res.ok) { const c = res.clone(); caches.open(CACHE_NAME).then(cache => cache.put(req, c)); }
+      return res;
+    }))
   );
 });
 
@@ -57,59 +60,45 @@ self.addEventListener('push', event => {
   if (!event.data) return;
 
   let payload;
-  try {
-    payload = event.data.json();
-  } catch (e) {
-    payload = { title: '🛡️ LSC Safety', body: event.data.text(), type: 'general' };
-  }
+  try { payload = event.data.json(); }
+  catch (e) { payload = { title: '🛡️ LSC Safety', body: event.data.text(), type: 'general' }; }
 
   const isEmergency = payload.type === 'emergency';
 
   const options = {
     body: payload.body,
-    icon: '/icon-192.png',
-    badge: '/icon-72.png',
-    vibrate: isEmergency
-      ? [400, 100, 400, 100, 400, 100, 600, 100, 600]  // Strong emergency pattern
-      : [200, 100, 200],                                  // Gentle chat pattern
-    tag: isEmergency ? 'emergency-alert' : `chat-${payload.timestamp}`,
-    requireInteraction: isEmergency, // Emergency stays until dismissed
-    renotify: isEmergency,
+    icon: '/icon.png',
+    badge: '/icon.png',
+    vibrate: isEmergency ? [400, 100, 400, 100, 400, 100, 600, 100, 600] : [200, 100, 200],
+    tag: isEmergency ? 'emergency-alert' : 'chat-group',
+    requireInteraction: isEmergency,
+    renotify: true,
     silent: false,
-    data: {
-      url: '/',
-      type: payload.type,
-      timestamp: payload.timestamp,
-      ...payload.data
-    },
+    data: { url: '/', type: payload.type, timestamp: payload.timestamp, ...(payload.data || {}) },
     actions: isEmergency
       ? [{ action: 'open', title: '🚨 Open App NOW' }]
       : [{ action: 'open', title: 'View' }, { action: 'dismiss', title: 'Dismiss' }]
   };
 
-  // Group chat notifications — show count instead of spam
-  if (!isEmergency) {
-    event.waitUntil(
-      self.registration.getNotifications({ tag: 'chat-group' }).then(existing => {
-        if (existing.length > 0) {
-          // Update existing grouped notification
-          const count = (existing[0].data?.count || 1) + 1;
-          options.tag = 'chat-group';
-          options.body = `${count} new messages from the team`;
-          options.data = { ...options.data, count };
-          existing.forEach(n => n.close());
-        }
-        return self.registration.showNotification(
-          isEmergency ? '🚨 EMERGENCY ALERT' : '🛡️ LSC Safety Unit',
-          options
-        );
-      })
-    );
-  } else {
-    event.waitUntil(
-      self.registration.showNotification('🚨 EMERGENCY ALERT', options)
-    );
+  if (isEmergency) {
+    event.waitUntil(self.registration.showNotification(payload.title || '🚨 EMERGENCY ALERT', options));
+    return;
   }
+
+  // Chat: skip if the app is open on screen (it beeps itself); otherwise group into one notification.
+  event.waitUntil((async () => {
+    const wins = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+    if (wins.some(w => w.visibilityState === 'visible')) return;
+    const existing = await self.registration.getNotifications({ tag: 'chat-group' });
+    let title = payload.title || '🛡️ LSC Safety Unit';
+    if (existing.length) {
+      const count = (existing[0].data?.count || 1) + 1;
+      title = '🛡️ LSC Safety Unit';
+      options.body = `${count} new messages from the team`;
+      options.data.count = count;
+    }
+    return self.registration.showNotification(title, options);
+  })());
 });
 
 // ── NOTIFICATION CLICK ──
@@ -144,16 +133,16 @@ function urlB64ToUint8Array(b64) {
 }
 
 self.addEventListener('pushsubscriptionchange', event => {
+  const oldEndpoint = event.oldSubscription && event.oldSubscription.endpoint;
+  if (!oldEndpoint) return; // app re-registers on next open
   event.waitUntil(
-    self.registration.pushManager.subscribe({
+    (event.newSubscription ? Promise.resolve(event.newSubscription) : self.registration.pushManager.subscribe({
       userVisibleOnly: true,
       applicationServerKey: urlB64ToUint8Array(VAPID_PUBLIC_KEY)
-    }).then(subscription => {
-      return fetch('/api/update-subscription', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subscription })
-      });
-    })
+    })).then(sub => fetch('/api/update-subscription', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ oldEndpoint, subscription: sub.toJSON() })
+    }))
   );
 });

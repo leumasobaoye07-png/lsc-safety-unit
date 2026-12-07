@@ -17,7 +17,7 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY || 'sb_publishable_ka3e0ngwN0PeLMeRYqgD6w_1FrDeiVW' }}
         run: |
           code=$(curl -s -o /dev/null -w "%{http_code}" \
-            "$SUPABASE_URL/rest/v1/teams?select=id&limit=1" \
+            -X POST "$SUPABASE_URL/rest/v1/rpc/lsc_members" -H "Content-Type: application/json" -d "{}" \
             -H "apikey: $SUPABASE_KEY" -H "Authorization: Bearer $SUPABASE_KEY")
           echo "HTTP $code"
           [ "$code" -lt 500 ] || exit 1
