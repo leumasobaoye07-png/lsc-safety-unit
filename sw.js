@@ -1,7 +1,7 @@
-// LSC Safety Unit — Service Worker v10
+// LSC Safety Unit — Service Worker v11
 // Handles: caching + push notifications + notification clicks
 
-const CACHE_NAME = 'lsc-safety-v10';
+const CACHE_NAME = 'lsc-safety-v11';
 const CACHE_URLS = [
   '/',
   '/index.html',
@@ -26,6 +26,10 @@ self.addEventListener('activate', event => {
     caches.keys().then(keys =>
       Promise.all(keys.filter(k => k !== CACHE_NAME).map(k => caches.delete(k)))
     ).then(() => self.clients.claim())
+     // A phone still showing a page from an older worker/cache gets reloaded once onto the
+     // current page. Runs only when a new worker version activates, so it can't loop.
+     .then(() => self.clients.matchAll({ type: 'window' }))
+     .then(clients => Promise.all(clients.map(c => c.navigate(c.url).catch(() => null))))
   );
 });
 
