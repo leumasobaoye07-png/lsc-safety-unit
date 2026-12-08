@@ -182,14 +182,23 @@ async function subscribeToPush({ askPermission = true } = {}) {
 // Server builds the notification from the DB row (kind + id), so content can't be spoofed.
 // keepalive lets the request finish if the sender closes the app right after sending.
 // Retries once on network/5xx; 4xx (bad session, too old) won't improve on retry.
+// Sent through Supabase (lsc-push edge function) first: some Nigerian networks (Airtel) can't
+// reach *.vercel.app, and Supabase is the host every phone already needs. Vercel's /api/push is
+// the fallback, used only when the Supabase call fails outright (network error or 5xx).
 async function sendPush(kind, refId) {
   const body = JSON.stringify({ token: getToken(), kind, refId });
+  const targets = [
+    { url: `${SUPABASE_URL}/functions/v1/lsc-push`, headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY } },
+    { url: '/api/push', headers: { 'Content-Type': 'application/json' } },
+  ];
   for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const r = await fetch('/api/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true });
-      if (r.status < 500) return;
-    } catch (e) {
-      console.warn('sendPush failed:', e.message);
+    for (const t of targets) {
+      try {
+        const r = await fetch(t.url, { method: 'POST', headers: t.headers, body, keepalive: true });
+        if (r.status < 500) return;
+      } catch (e) {
+        console.warn('sendPush failed:', t.url, e.message);
+      }
     }
     await new Promise(res => setTimeout(res, 1500));
   }
