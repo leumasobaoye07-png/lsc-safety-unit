@@ -1341,7 +1341,7 @@ function MainApp() {
     const sig = async () => {
       try {
         const r = await fetch("/index.html?v=" + Date.now(), { method: "HEAD", cache: "no-store" });
-        return r.ok ? (r.headers.get("etag") || r.headers.get("last-modified")) : null;
+        return r.ok ? r.headers.get("etag") : null; // Vercel ETag = content hash; last-modified is per-request, never use it
       } catch (_) { return null; }
     };
     const check = async onReopen => {
