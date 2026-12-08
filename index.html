@@ -1043,6 +1043,7 @@ function MainApp() {
   const [teamData, setTeamData] = useState(null);
   const [reportData, setReportData] = useState(null);
   const [netError, setNetError] = useState(null);
+  const [updateReady, setUpdateReady] = useState(false);
   const [notifPermission, setNotifPermission] = useState(typeof Notification !== "undefined" ? Notification.permission : "default");
 
   // Modals
@@ -1329,6 +1330,37 @@ function MainApp() {
     setAbsenceNotes(abMap);
     handleEmergency(d.emergency);
   }
+
+  // ── AUTO-UPDATE ──
+  // A Home Screen app stays alive in memory for days, so it never re-fetches the page and keeps
+  // running old code. Compare the live page's ETag with the one we started with: reload on
+  // reopen (nothing in progress yet), otherwise offer a one-tap update banner.
+  useEffect(() => {
+    if (IS_DEMO) return;
+    let base = null, hiddenAt = 0;
+    const sig = async () => {
+      try {
+        const r = await fetch("/index.html?v=" + Date.now(), { method: "HEAD", cache: "no-store" });
+        return r.ok ? (r.headers.get("etag") || r.headers.get("last-modified")) : null;
+      } catch (_) { return null; }
+    };
+    const check = async onReopen => {
+      const s = await sig();
+      if (!s) return;
+      if (base === null) { base = s; return; }
+      if (s === base) return;
+      if (onReopen && !recRef.current) { window.location.reload(); return; }
+      setUpdateReady(true);
+    };
+    check(false);
+    const iv = setInterval(() => { if (document.visibilityState === "visible") check(false); }, 10 * 60e3);
+    const onVis = () => {
+      if (document.visibilityState === "hidden") { hiddenAt = Date.now(); return; }
+      if (hiddenAt && Date.now() - hiddenAt > 30e3) check(true);
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { clearInterval(iv); document.removeEventListener("visibilitychange", onVis); };
+  }, []);
 
   // ── SYNC — one light request every 2s while open, full refresh every 30s ──
   async function syncOnce() {
@@ -1999,6 +2031,12 @@ function MainApp() {
           </div>
         </div>
       </div>
+
+      {updateReady && (
+        <div onClick={() => window.location.reload()} style={{ background: "#1e1608", borderBottom: `1px solid ${C.gold}`, color: C.gold, fontSize: 12, padding: "8px 12px", textAlign: "center", cursor: "pointer", fontFamily: "Georgia, serif" }}>
+          ⬆️ New version of Living Shield available — <b>tap to update</b>
+        </div>
+      )}
 
       {/* NAV */}
       <div style={{ background: "#0f0e0a", borderBottom: `1px solid ${C.border}`, display: "flex", overflowX: "auto", maxWidth: 720, margin: "0 auto", width: "100%", padding: "0 6px" }}>
