@@ -179,21 +179,10 @@ async function subscribeToPush({ askPermission = true } = {}) {
   }
 }
 
-// Server builds the notification from the DB row (kind + id), so content can't be spoofed.
-// keepalive lets the request finish if the sender closes the app right after sending.
-// Retries once on network/5xx; 4xx (bad session, too old) won't improve on retry.
-async function sendPush(kind, refId) {
-  const body = JSON.stringify({ token: getToken(), kind, refId });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const r = await fetch('/api/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true });
-      if (r.status < 500) return;
-    } catch (e) {
-      console.warn('sendPush failed:', e.message);
-    }
-    await new Promise(res => setTimeout(res, 1500));
-  }
-}
+// Pushes are sent by the database: an AFTER INSERT trigger on emergency_alerts/messages calls
+// /api/push server-to-server (migration 009). Phones no longer call Vercel for this, so a sender
+// on a network that can't reach *.vercel.app (Airtel) still notifies the whole team.
+async function sendPush() {}
 
 const IS_IOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const IS_STANDALONE = (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || navigator.standalone === true;

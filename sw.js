@@ -162,10 +162,15 @@ self.addEventListener('pushsubscriptionchange', event => {
     (event.newSubscription ? Promise.resolve(event.newSubscription) : self.registration.pushManager.subscribe({
       userVisibleOnly: true,
       applicationServerKey: urlB64ToUint8Array(VAPID_PUBLIC_KEY)
-    })).then(sub => fetch('/api/update-subscription', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ oldEndpoint, subscription: sub.toJSON() })
-    }))
+    })).then(sub => {
+      // Straight to Supabase (Vercel is unreachable on some networks). Knowing the old endpoint
+      // authorises the swap inside lsc_push_rotate; the publishable key is public.
+      const k = sub.toJSON().keys || {};
+      return fetch('https://rpgskgleoltfaiadeyot.supabase.co/rest/v1/rpc/lsc_push_rotate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', apikey: 'sb_publishable_ka3e0ngwN0PeLMeRYqgD6w_1FrDeiVW' },
+        body: JSON.stringify({ p_old_endpoint: oldEndpoint, p_endpoint: sub.endpoint, p_p256dh: k.p256dh, p_auth: k.auth })
+      });
+    })
   );
 });

@@ -1,6 +1,9 @@
 // api/push.js — sends Web Push for a chat message or emergency alert.
-// Caller sends { token, kind, refId }. The DB checks the session and builds the
-// notification text from the stored row, so pushes can't be forged or spammed.
+// Two callers, same output (the DB builds the text from the stored row, so pushes can't be forged):
+//  - the database (normal path): an AFTER INSERT trigger posts { kind, refId } with x-cron-secret,
+//    so a sender on a network that can't reach Vercel (e.g. Airtel) still notifies everyone;
+//  - phones { token, kind, refId } (legacy, old cached app versions): still accepted, but the DB
+//    now returns no recipients for it, because the trigger has already sent the push.
 
 const webpush = require('web-push');
 const crypto = require('crypto');
@@ -43,16 +46,24 @@ module.exports = async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed', vapidOk: VAPID_OK });
   if (!VAPID_OK) return res.status(500).json({ error: 'vapid_key_mismatch' });
 
+  const secret = req.headers['x-cron-secret'];
   const { token, kind, refId } = req.body || {};
-  if (!token || !['chat', 'emergency'].includes(kind) || !Number.isFinite(Number(refId))) {
+  const kinds = secret ? ['chat', 'emergency', 'probe'] : ['chat', 'emergency'];
+  if ((!secret && !token) || !kinds.includes(kind) || !Number.isFinite(Number(refId))) {
     return res.status(400).json({ error: 'bad_request' });
   }
+  const loadJob = () => secret
+    ? rpc('lsc_push_job_server', { p_secret: secret, p_kind: kind, p_ref_id: Number(refId) })
+    : rpc('lsc_push_job', { p_token: token, p_kind: kind, p_ref_id: Number(refId) });
+  const removeExpired = eps => secret
+    ? rpc('lsc_reminders_cleanup', { p_secret: secret, p_endpoints: eps })
+    : rpc('lsc_push_remove', { p_token: token, p_endpoints: eps });
 
   let job;
   try {
-    job = await rpc('lsc_push_job', { p_token: token, p_kind: kind, p_ref_id: Number(refId) });
+    job = await loadJob();
   } catch (e) {
-    const code = e.message === 'invalid_session' ? 401 : e.message === 'not_found' ? 404 : 502;
+    const code = e.message === 'invalid_session' || e.message === 'forbidden' ? 401 : e.message === 'not_found' ? 404 : 502;
     return res.status(code).json({ error: e.message });
   }
 
@@ -97,14 +108,14 @@ module.exports = async function handler(req, res) {
     for (let wave = 2; wave <= EMERGENCY_WAVES; wave++) {
       await new Promise(r => setTimeout(r, EMERGENCY_GAP_MS));
       let again;
-      try { again = await rpc('lsc_push_job', { p_token: token, p_kind: kind, p_ref_id: Number(refId) }); }
+      try { again = await loadJob(); }
       catch (_) { break; } // cancelled, expired (>2 min) or session gone
       await sendWave(again, wave);
       waves = wave;
     }
   }
 
-  if (expired.size) await rpc('lsc_push_remove', { p_token: token, p_endpoints: [...expired] }).catch(() => {});
+  if (expired.size) await removeExpired([...expired]).catch(() => {});
 
   return res.status(200).json({ sent: first.sent, failed: first.total - first.sent, expired: expired.size, total: first.total, waves });
 };
