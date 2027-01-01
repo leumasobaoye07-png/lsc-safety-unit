@@ -1818,7 +1818,7 @@ function MainApp() {
         setLoggedIn(me);
         saveSession(getToken(), me);
       } catch (e) {
-        setPinMsg(e.message === "weak_pin" ? "Too easy to guess. Avoid 1234, 0000, repeats and old default PINs." : "Update failed. Try again.");
+        setPinMsg(e.message === "weak_pin" ? "Too easy to guess. Avoid 1234, 0000, repeats and old default PINs." : e.message === "same_pin" ? "That's your current PIN. Choose a new one." : "Update failed. Try again.");
         return;
       }
     }
