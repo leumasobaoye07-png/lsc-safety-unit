@@ -17,7 +17,11 @@ const EXT: Record<string, string> = {
   "audio/webm": "webm",
   "audio/ogg": "ogg",
 };
-const ALLOWED_ORIGINS = [/^https:\/\/lsc-safety-unit(-[a-z0-9-]+)?\.vercel\.app$/, /^http:\/\/localhost(:\d+)?$/];
+const ALLOWED_ORIGINS = [
+  /^https:\/\/(www\.)?livingshield\.com\.ng$/,
+  /^https:\/\/lsc-safety-unit(-[a-z0-9-]+)?\.vercel\.app$/,
+  /^http:\/\/localhost(:\d+)?$/,
+];
 
 const admin = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -28,7 +32,7 @@ const admin = createClient(
 function cors(origin: string | null) {
   const ok = origin && ALLOWED_ORIGINS.some(re => re.test(origin));
   return {
-    "Access-Control-Allow-Origin": ok ? origin! : "https://lsc-safety-unit.vercel.app",
+    "Access-Control-Allow-Origin": ok ? origin! : "https://livingshield.com.ng",
     "Access-Control-Allow-Methods": "POST, OPTIONS",
     "Access-Control-Allow-Headers": "content-type, apikey, authorization, x-client-info",
     "Vary": "Origin",
